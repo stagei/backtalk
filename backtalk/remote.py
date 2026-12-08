@@ -40,6 +40,21 @@ def mark_pc():
     """The PC microphone or talk key just produced a line: answer here."""
     global _pc_t
     _pc_t = time.time()
+    from backtalk import vtrace
+    vtrace.trace("mark_pc")
+
+
+def routing_info() -> dict:
+    """The inputs routing() decides on, for the voice trace."""
+    now = time.time()
+    def _age(p):
+        try:
+            return round(now - os.path.getmtime(p), 2)
+        except OSError:
+            return None
+    return {"hb_age": _age(_ACTIVE), "phone_age": _age(_PHONE),
+            "pc_age": round(now - _pc_t, 2) if _pc_t else None,
+            "fresh_s": _FRESH_S}
 
 
 def routing() -> bool:
@@ -56,7 +71,7 @@ def routing() -> bool:
         return _pc_t == 0.0
 
 
-def publish(rate: int, pcm: np.ndarray):
+def publish(rate: int, pcm: np.ndarray, cid=None):
     """Write one spoken chunk as a WAV the remote page will fetch."""
     global _last_n
     os.makedirs(_OUT, exist_ok=True)
@@ -70,6 +85,9 @@ def publish(rate: int, pcm: np.ndarray):
         w.setframerate(rate)
         w.writeframes(np.asarray(pcm, dtype=np.int16).tobytes())
     os.replace(tmp, os.path.join(_OUT, name))
+    from backtalk import vtrace
+    vtrace.trace("clip_published", cid=cid, wav=name,
+                 dur=round(len(pcm) / float(rate), 2))
     _prune(_OUT)
 
 
@@ -115,7 +133,8 @@ def _loop(q):
                 text = ears.transcribe(pcm)
                 if text:
                     print(f"[remote] {text}", flush=True)
-                    q.put(text)
+                    from backtalk import vtrace
+                    q.put(vtrace.tag(text, "phone_audio"))
             _prune(_IN)
         except Exception as e:
             log(f"[remote] error: {e}")

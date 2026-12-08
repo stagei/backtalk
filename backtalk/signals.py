@@ -34,6 +34,9 @@ is the whole integration surface:
   .voice_inbox        READ here, written by a face: one JSON {ts, text}
                       per line, typed in the face's chat bar. Each line
                       becomes a typed turn, exactly like the terminal.
+  .voice_prefs        JSON {silent, mute_thinking, mute_missions}: live
+                      audio toggles, written by the face/phone buttons,
+                      the console phrases and tools/audio_modes.py.
 
 Written to signals_dir (default: the repo root). Visualizers built on
 this contract just work.
@@ -66,22 +69,64 @@ _RATE_LIMIT_FILE = os.path.join(_DIR, ".voice_rate_limits")
 _FEED_FILE = os.path.join(_DIR, ".voice_feed")
 _ASK_FILE = os.path.join(_DIR, ".voice_ask")
 _INBOX_FILE = os.path.join(_DIR, ".voice_inbox")
-_PREFS_FILE = os.path.join(_DIR, ".voice_prefs")   # written by the face server: mute_thinking, silent
-_prefs_cache: tuple[float, dict] = (0.0, {})
+_PREFS_FILE = os.path.join(_DIR, ".voice_prefs")   # mute_thinking, silent, mute_missions
+PREF_KEYS = ("mute_thinking", "silent", "mute_missions")
+_prefs_cache: tuple = (0.0, {})
+
+
+def _pref_default(key: str) -> bool:
+    d = CFG.get("audio_defaults")
+    return bool(d.get(key)) if isinstance(d, dict) else False
 
 
 def pref(key: str) -> bool:
-    """A UI toggle from .voice_prefs, re-read only when the file changes."""
+    """A live audio toggle from .voice_prefs (written by the face and phone
+    buttons, the console phrases and tools/audio_modes.py), re-read only
+    when the file changes. A key the file lacks falls back to
+    audio_defaults in backtalk.json."""
     global _prefs_cache
     try:
-        m = os.path.getmtime(_PREFS_FILE)
+        st = os.stat(_PREFS_FILE)
+        # inode too: two quick atomic writes can share an mtime tick
+        m = (st.st_mtime_ns, st.st_ino)
         if m != _prefs_cache[0]:
             with open(_PREFS_FILE, encoding="utf-8") as f:
                 data = json.load(f)
             _prefs_cache = (m, data if isinstance(data, dict) else {})
     except (OSError, ValueError):
         _prefs_cache = (0.0, {})
-    return bool(_prefs_cache[1].get(key))
+    data = _prefs_cache[1]
+    return bool(data[key]) if key in data else _pref_default(key)
+
+
+def set_prefs(**changes) -> dict:
+    """Merge known boolean toggles into .voice_prefs atomically and return
+    the full set. Takes effect live: every reader re-reads on mtime."""
+    global _prefs_cache
+    cur = {k: pref(k) for k in PREF_KEYS}
+    try:
+        with open(_PREFS_FILE, encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            cur.update({k: v for k, v in raw.items() if k not in PREF_KEYS})
+    except (OSError, ValueError):
+        pass
+    for k, v in changes.items():
+        if k in PREF_KEYS:
+            cur[k] = bool(v)
+    tmp = f"{_PREFS_FILE}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cur, f)
+    for i in range(20):
+        try:
+            os.replace(tmp, _PREFS_FILE)
+            break
+        except PermissionError:          # a reader holds it open (Windows)
+            if i == 19:
+                raise
+            time.sleep(0.05)
+    _prefs_cache = (0.0, {})
+    return {k: pref(k) for k in PREF_KEYS}
 
 _BH = CFG.get("barehands_state_dir") or ""
 _BH_STATE = os.path.join(_BH, "state") if _BH else ""
@@ -331,7 +376,7 @@ def static_start():
     global _static_proc
     if not _THINKING_SOUND or not os.path.exists(_THINKING_SOUND):
         return
-    if pref("mute_thinking"):
+    if pref("mute_thinking") or pref("silent"):
         return
     from backtalk import remote
     if remote.routing():
@@ -348,6 +393,19 @@ def static_start():
             f.write(str(_static_proc.pid))
     except OSError:
         _static_proc = None
+        return
+    threading.Thread(target=_static_guard, args=(_static_proc,),
+                     daemon=True).start()
+
+
+def _static_guard(proc: subprocess.Popen):
+    """A toggle flipped mid-think (button, CLI, phone) cuts the sound now,
+    not when the turn ends."""
+    while proc.poll() is None and proc is _static_proc:
+        if pref("mute_thinking") or pref("silent"):
+            static_stop()
+            return
+        time.sleep(0.4)
 
 
 def static_stop():

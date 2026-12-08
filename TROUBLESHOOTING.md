@@ -25,7 +25,7 @@ Written for humans AND for AI assistants. If you're an AI helping someone debug 
 - **ElevenLabs sounds worse than their website**: their site previews are mastered demo clips; the raw API never matches them. The shipped `master` ffmpeg chain closes the gap; make sure `ffmpeg` is installed, and don't set the style parameter or switch to the multilingual model for English (both make delivery slow and dull).
 - **It started asking permission out loud after an update**: that is the new default (safe by default, auto-approve by choice). Say "stop asking for permission" in a voice session and confirm for an immediate, saved flip; or tell your agent to set `"permission_mode": "bypassPermissions"`, which takes effect the next time the voice line starts. The agent writes the config, never you.
 - **It asked permission, then said "no answer, so I didn't do it"**: the spoken ask waits about 75 seconds, then treats silence as no. Hold the key and answer with an exact "yes" (or "go ahead", "approved") to approve, "details" to hear the exact command it wants to run, or anything else to deny; a denial's words are passed back to the agent as the reason, so spoken redirections work. Done with the checks entirely? "Stop asking for permission" and "turn off the permission prompts" both work, with a confirm.
-- **A voice command didn't trigger**: console phrases match exactly, spoken alone: "clear the session", "compact the session", "switch to the deep model", "back to the fast model", "set effort to low" (or medium, high, max), "usage report", "go hands free" and "push to talk mode" (the microphone), "stop asking for permission" and "start asking again" (approvals). Extra words around them make a normal sentence for the agent instead. That guard is deliberate.
+- **A voice command didn't trigger**: console phrases match exactly, spoken alone: "clear the session", "compact the session", "switch to the deep model", "back to the fast model", "set effort to low" (or medium, high, max), "usage report", "go hands free" and "push to talk mode" (the microphone), "stop asking for permission" and "start asking again" (approvals), "silent mode on" / "go silent" / "silent mode off" / "speak again", "think sound on" / "think sound off", "mission announcements on" / "mission announcements off" (live audio toggles). Extra words around them make a normal sentence for the agent instead. That guard is deliberate.
 - **"Hands-free" vs auto-approve, because the words matter**: hands-free is the MICROPHONE (always listening, no button; "go hands free" / "push to talk mode"). Auto-approve is PERMISSIONS (act without asking; "stop asking for permission" / "start asking again"). They are separate settings and switch separately.
 - **It answers my previous question instead of the one I just asked**: this is the interrupt-desync bug this codebase specifically armors against (`brain.reset_turn`); if you EVER see it, something has changed in the SDK. Grab `logs/backtalk.log` and file an issue; the log will show whether the stale-turn drain ran.
 
@@ -49,6 +49,24 @@ That sound is the safety net working: on any ElevenLabs failure, backtalk falls 
 ## Hands-free listening: the tradeoff
 
 Hands-free listening (the setup question, `"mic_mode": "open"`, the spoken "go hands free", or the `--open-mic` launch flag) listens continuously with voice-activity detection instead of hold-to-talk. Know what you're trading: any speech in the room (a video, music with vocals, another voice assistant) can be transcribed and answered as if it were you. Push to talk is the default because the button is a perfect voice-activity detector and the mic is *closed* the rest of the time. Two things stay true in hands-free: the talk key still works (it interrupts, and holding it always gets you heard over room noise), and spoken permission checks accept only an exact "yes", so stray room audio cannot approve an action. With open speakers, answer permission checks with the button held, or wear headphones. `--barge-in` (interrupting it by talking over it) additionally requires headphones, or it hears its own reply and interrupts itself.
+
+## Voice trace: who said what, and where the reply played
+
+Mixed-up replies, or the voice coming out of the PC while you're on the phone? Turn on the trace. Every message gets a correlation id (`cid`) that follows it through the brain, each spoken chunk, the phone clip and the gateway, one JSON line per event in `logs/voice-trace.jsonl` (5 MB, three rotations). Settings in `backtalk.json`:
+
+- `voice_trace` (default `true`): metadata only (source, length, a short hash, timings, routing reason, queue depth, heartbeat ages).
+- `voice_trace_text` (default `false`): also log the message and sentence text. Turn it on only while debugging.
+- `voice_trace_file`: where the file goes (default `logs/voice-trace.jsonl` next to the signals directory).
+
+The phone gateway (`ai-visualizer/lan.py`) reads the same switches and adds `say_received`, `audio_received`, `hb_first`, `hb_resume`, `page_resume`, `out_listed`, `wav_fetched` and `wav_missing`. Each takes effect at the next restart.
+
+Read a session: `backtalk\.venv\Scripts\python.exe tools\voice_trace_report.py --minutes 10` (`--flags-only`, `--all` for rotated files, `--file` for another trace). Flags: `PC_WHILE_PHONE` (a phone message spoken on the PC, with the heartbeat age), `SPLIT_ROUTE`, `STALE_SPEECH` (an older reply spoken after a barge-in), `REORDERED`, `BURST`, `HB_GAP` (the phone page went quiet, which is what iOS does during Siri dictation, keyboard use or screen lock), `UNPLAYED` (a clip published but never fetched) and `SLOW_QUEUE`.
+
+Sources: `phone_text` (the phone chat box *and* Siri dictation into it, which the server can't tell apart), `pc_chatbar` (the face chat bar; an inbox line counts as phone only if `last_phone` is under 5 s old), `phone_audio`, `pc_mic`, `pc_ptt`, `pc_terminal`, `internal`.
+
+**Reproduce it (Geir):** after a restart, tick "speak here" on the phone. Ask something long, and while it's answering, send three short messages a second apart. Then dictate one with Siri, and lock the screen halfway through a reply. Tell the assistant the time.
+
+**Reproduce it (assistant):** run `tools/voice_trace_report.py --minutes 15` and read the flags. Offline, with no audio and no live services: `backtalk\.venv\Scripts\python.exe tools\voice_trace_harness.py` runs the real Mouth, routing and trace against a scratch bus. It covers a barge-in on the phone, a stale heartbeat, a phone burst and a PC burst, and checks that the report flags the PC-while-phone case. Expected: 5 PASS, exit 0.
 
 ## For AI assistants: the architecture in six lines
 

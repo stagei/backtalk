@@ -52,6 +52,7 @@ import sounddevice as sd
 
 from backtalk.config import CFG, NO_WINDOW
 from backtalk.vlog import log
+from backtalk import vtrace as _vt
 
 KOKORO_RATE = 24000
 EL_RATE = 44100
@@ -338,6 +339,12 @@ class Mouth:
         from backtalk.ducking import Ducker
         self._q: queue.Queue = queue.Queue()
         self._stop = threading.Event()
+        # Barge-in generation: shut_up() bumps it, and a chunk born under
+        # an older one is dropped even if the worker had already taken it
+        # (the per-item _stop.clear() used to let that one chunk through,
+        # and the phone branch never looked at _stop at all).
+        self._gen = 0
+        self._cur_gen = 0
         self._speaking = threading.Event()
         # The one persistent output stream (audio law #1).
         # Worker-thread-only — never touch from other threads.
@@ -360,7 +367,7 @@ class Mouth:
         if self._silent():
             return
         for s in split_sentences(text):
-            self._q.put((s, None))
+            self._q.put((s, None, self._gen, _vt.current()))
 
     def _silent(self) -> bool:
         """Silent mode (a UI toggle): replies stay in the chat panel and are
@@ -373,7 +380,7 @@ class Mouth:
         signals.reply_done()
         return True
 
-    def say_chunk(self, text: str, directions=None):
+    def say_chunk(self, text: str, directions=None, cid=None):
         """Queue text as ONE TTS request, no sentence splitting — fuller
         chunks get livelier prosody (single short sentences come out
         dull).
@@ -383,16 +390,22 @@ class Mouth:
         is why they travel with it instead of firing at parse time."""
         text = text.strip()
         if text and not self._silent():
-            self._q.put((text, directions or None))
+            self._q.put((text, directions or None, self._gen,
+                         cid or _vt.current()))
 
     def shut_up(self):
         """Barge-in: stop current playback and flush everything queued."""
+        self._gen += 1
         self._stop.set()
+        dropped = 0
         try:
             while True:
                 self._q.get_nowait()
+                dropped += 1
         except queue.Empty:
             pass
+        _vt.trace("shut_up", dropped=dropped, gen=self._gen,
+                  speaking=self._speaking.is_set())
 
     def shutdown(self):
         """Exit path: stop playback and restore the music SYNCHRONOUSLY
@@ -413,16 +426,35 @@ class Mouth:
         from backtalk import signals
         while True:
             item = self._q.get()
-            sentence, directions = item if isinstance(item, tuple) else (item, None)
+            if isinstance(item, tuple) and len(item) == 4:
+                sentence, directions, g, cid = item
+            else:
+                (sentence, directions), g, cid = (
+                    item if isinstance(item, tuple) else (item, None),
+                    self._gen, None)
             if not sentence:
                 continue
             self._stop.clear()
+            self._cur_gen = g
+            if g != self._gen or signals.pref("silent"):
+                # born before a barge-in (stale), or queued before silent
+                # mode went on: dropped, never voiced
+                if g != self._gen:
+                    _vt.trace("chunk_dropped_stale", cid=cid, gen=g,
+                              now_gen=self._gen, **_vt.text_fields(sentence))
+                if self._q.empty():
+                    if self._speaking.is_set():
+                        self._speaking.clear()
+                        self.ducker.speech_end()
+                    signals.reply_done()
+                    signals.set_state("idle")
+                continue
             self._speaking.set()
             self.ducker.speech_start()
             signals.static_stop()     # thinking sound dies when speech starts
             signals.set_state("speaking")
             try:
-                self._play_stream(sentence, directions)
+                self._play_stream(sentence, directions, cid=cid)
             except Exception as e:
                 log(f"[mouth] synth/play error: {e}")
             finally:
@@ -483,8 +515,11 @@ class Mouth:
         self._out = None
         self._out_rate = None
 
+    def _stale(self) -> bool:
+        return self._stop.is_set() or self._cur_gen != self._gen
+
     def _play_stream(self, sentence: str, directions=None, block: int = 2205,
-                     prebuffer_s: float = 0.75):
+                     prebuffer_s: float = 0.75, cid=None):
         """Stream-synthesize and play with the head-start buffer (audio
         law #2). stop() reacts ~50ms. The sample rate comes from
         whichever engine actually answered."""
@@ -501,14 +536,35 @@ class Mouth:
                 break
         if rate is None:
             return
+        if signals.pref("silent"):
+            return              # silent mode went on while this synthesized
+        if self._stale():
+            _vt.trace("chunk_dropped_stale", cid=cid, at="after_prebuffer",
+                      **_vt.text_fields(sentence))
+            return
         from backtalk import remote
-        if remote.routing():
+        to_phone = remote.routing()
+        _vt.trace("speak", cid=cid, target="phone" if to_phone else "pc",
+                  why=remote.routing_info(), q=self._q.qsize(),
+                  **_vt.text_fields(sentence))
+        if to_phone:
             # A remote page (phone, another computer) has the voice: collect
             # the whole chunk and hand it over instead of the speakers.
             if directions:
                 signals.direction(directions)
-            rest = [p for _, p in gen]
-            remote.publish(rate, np.concatenate(head + rest))
+            rest = []
+            for _, p in gen:
+                if self._stale():
+                    break
+                rest.append(p)
+            if signals.pref("silent"):
+                return          # no WAV for the phone either
+            if self._stale():
+                # barged in while this chunk synthesized: never publish it
+                _vt.trace("chunk_dropped_stale", cid=cid, at="before_publish",
+                          **_vt.text_fields(sentence))
+                return
+            remote.publish(rate, np.concatenate(head + rest), cid=cid)
             return
         try:
             out = self._get_out(rate)
@@ -521,13 +577,13 @@ class Mouth:
 
             def _write(pcm):
                 for i in range(0, len(pcm), block):
-                    if self._stop.is_set():
+                    if self._stale() or signals.pref("silent"):
                         return False
                     out.write(pcm[i:i + block])
                     # Re-check after the blocking write: a barge-in
                     # landing mid-block must not let feed_waveform
                     # re-assert "speaking" over a fresh "listening".
-                    if self._stop.is_set():
+                    if self._stale():
                         return False
                     signals.feed_waveform(pcm[i:i + block])
                 return True

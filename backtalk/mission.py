@@ -5,20 +5,28 @@
 it does (thinking, tool calls, replies, plain-English explanations) to
 .voice_mission/<id>/mission.json, which the visualizer draws as a live canvas.
 Any number of missions run in parallel; at most one may edit Jarvis itself.
+A mission that cannot start yet (another self-edit mission is running, or a
+Jarvis restart is pending) is QUEUED: it shows as a dormant pill and starts
+by itself, oldest first (higher priority first), when the way is clear.
 
   python -m backtalk.mission run <id>   runs .voice_mission/<id>/task.json
-  python -m backtalk.mission stop [id]  stops one mission, or all running
+  python -m backtalk.mission stop [id]  stops/cancels one, or all (+ queue)
+  python -m backtalk.mission pump       starts whatever queued can start
 
-From code: mission.launch(task, title, model, max_s, then) -> (id, reason),
-mission.stop(id=None), mission.mark_solved(id), mission.resume(id, note).
-max_s is a hard time cap; `then` ({"model", "max_s"}) starts a follow-up
-mission when the cap is hit.
+From code: mission.launch(task, title, model, max_s, then, queue=True,
+priority=0) -> (id, None) started | (id, "queued") | (None, reason) when
+queue=False; mission.stop(id=None), mission.cancel(id), mission.queue_list(),
+mission.pump(), mission.recover(), mission.mark_solved(id),
+mission.resume(id, note). max_s is a hard time cap; `then` ({"model",
+"max_s"}) starts a follow-up mission when the cap is hit.
 """
 import asyncio
+import contextlib
 import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import threading
@@ -37,7 +45,17 @@ from copilot.session_events import (AssistantIntentData, AssistantMessageData,
 from backtalk.brain_copilot import _github_token
 from backtalk.config import CFG, popen_window_kwargs
 
-DIR = os.path.join(CFG["signals_dir"], ".voice_mission")
+DIR = os.environ.get("BACKTALK_MISSION_DIR") or os.path.join(
+    CFG["signals_dir"], ".voice_mission")
+HOME = os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))))
+# Restart-Jarvis.ps1 writes this instead of restarting while missions run
+# (the restart kills every runner); pump() fires it once none are running.
+RESTART = os.path.join(DIR, "restart_pending.json")
+RESTART_SCRIPT = os.environ.get("BACKTALK_RESTART_SCRIPT") or os.path.join(
+    HOME, "Restart-Jarvis.ps1")
+QLOG = os.path.join(DIR, "queue.log")
+_Q_LOCK = os.path.join(DIR, "queue.lock")
 MAX_EVENTS = 400
 EXPLAIN_EVERY_S = int(CFG.get("mission_explain_s", 300))
 CLOSE_AFTER_S = 600   # a finished mission leaves the list after this long
@@ -80,7 +98,7 @@ def all_missions(recent_s=24 * 3600):
         return out
     for n in names:
         m = read(n)
-        if m and (m["status"] == "running"
+        if m and (m["status"] in ("running", "queued")
                   or time.time() - m.get("updated", 0) < recent_s):
             out.append(m)
     out.sort(key=lambda m: m.get("started", 0))
@@ -89,6 +107,59 @@ def all_missions(recent_s=24 * 3600):
 
 def running_list():
     return [m for m in all_missions() if m["status"] == "running"]
+
+
+def queue_list():
+    """Queued missions in the order they will start: higher priority
+    first, then oldest first."""
+    q = [m for m in all_missions() if m["status"] == "queued"]
+    q.sort(key=lambda m: (-int(m.get("priority") or 0),
+                          m.get("queued_at") or 0, m["id"]))
+    return q
+
+
+def _qlog(msg):
+    try:
+        os.makedirs(DIR, exist_ok=True)
+        with open(QLOG, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S  ") + msg + "\n")
+    except OSError:
+        pass
+
+
+def _write_state(mid, m):
+    """Atomic mission.json write for states the runner does not own
+    (queued, cancelled, recovered)."""
+    os.makedirs(mdir(mid), exist_ok=True)
+    path = os.path.join(mdir(mid), "mission.json")
+    tmp = path + ".q.tmp"
+    data = json.dumps(m)
+    for attempt in range(8):
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(data)
+            os.replace(tmp, path)
+            return
+        except OSError:
+            time.sleep(0.05 * (attempt + 1))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(data)
+
+
+def _raw(mid):
+    try:
+        with open(os.path.join(mdir(mid), "mission.json"),
+                  encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _event(m, kind, text):
+    evs = m.setdefault("events", [])
+    n = max([e.get("n", 0) for e in evs] or [0]) + 1
+    evs.append({"n": n, "t": time.time(), "kind": kind,
+                "text": _clip(text, 2500)})
 
 
 # ---- registry: the live list of missions, numbered ----------------------
@@ -101,9 +172,9 @@ REG = os.path.join(DIR, "registry.json")
 _REG_LOCK = REG + ".lock"
 
 
-def _entry(num, mid, title, task, status, started):
+def _entry(num, mid, title, task, status, started, **extra):
     return {"num": num, "id": mid, "title": title, "task": _clip(task, 300),
-            "status": status, "started": started}
+            "status": status, "started": started, **extra}
 
 
 def _seed():
@@ -127,7 +198,7 @@ def _seed():
     reg = {"next": len(found) + 1, "missions": []}
     for i, (st, n, t, m) in enumerate(found, 1):
         status = m.get("status", "lost")
-        if status != "done":
+        if status not in ("done", "cancelled"):
             reg["missions"].append(_entry(
                 i, n, t.get("title") or _title(t["task"]), t["task"],
                 status, st))
@@ -144,13 +215,17 @@ def _sync(reg):
             if time.time() - e.get("started", 0) < 120:
                 keep.append(e)   # runner has not written mission.json yet
             continue
-        if m["status"] == "done":
+        if m["status"] in ("done", "cancelled"):
             continue
-        if m["status"] != "running" and time.time() - m.get(
+        if m["status"] not in ("running", "queued") and time.time() - m.get(
                 "updated", 0) > CLOSE_AFTER_S:
             continue   # finished more than ten minutes ago: auto-close
         e["status"] = m["status"]
         e["title"] = m.get("title") or e["title"]
+        e.pop("queue_pos", None)
+        if m["status"] == "queued":
+            e["priority"] = int(m.get("priority") or 0)
+            e["queued_at"] = m.get("queued_at") or e.get("started")
         keep.append(e)
     known = {e["id"] for e in keep} | {e["id"] for e in reg["missions"]}
     for m in running_list():
@@ -160,7 +235,12 @@ def _sync(reg):
                                m.get("task", ""), "running",
                                m.get("started", time.time())))
             reg["next"] += 1
+    for pos, m in enumerate(queue_list(), 1):
+        for e in keep:
+            if e["id"] == m["id"]:
+                e["queue_pos"] = pos
     reg["missions"] = sorted(keep, key=lambda e: e["num"])
+    reg["restart_pending"] = restart_pending()
 
 
 def _reg_edit(fn):
@@ -204,13 +284,22 @@ def registry():
     return _reg_edit(_sync)
 
 
-def _register(mid, title, task):
+def _register(mid, title, task, status="running", **extra):
     def add(reg):
         if not any(e["id"] == mid for e in reg["missions"]):
             reg["missions"].append(_entry(reg["next"], mid, title, task,
-                                          "running", time.time()))
+                                          status, time.time(), **extra))
             reg["next"] += 1
     _reg_edit(add)
+
+
+def _reg_status(mid, status):
+    def upd(reg):
+        for e in reg["missions"]:
+            if e["id"] == mid:
+                e["status"] = status
+        _sync(reg)
+    _reg_edit(upd)
 
 
 def resume_brief():
@@ -225,8 +314,9 @@ def resume_brief():
         if len(last) > 260:
             last = last[:260].rsplit(" ", 1)[0] + "..."
         state = {"running": "is still running", "lost": "lost contact when we quit",
-                 "stopped": "was stopped", "failed": "failed"}.get(
-                     e["status"], e["status"])
+                 "stopped": "was stopped", "failed": "failed",
+                 "queued": f"is queued, number {e.get('queue_pos', '?')} "
+                           "in line"}.get(e["status"], e["status"])
         parts.append(f"Mission {e['num']} {state}."
                      + (f" Last I knew: {last}" if last else ""))
     return " ".join(parts)
@@ -272,35 +362,10 @@ def _title(task):
     return _clip(first, 44)
 
 
-def launch(task: str, title: str = "", model: str = "", max_s: int = 0,
-           then: dict = None):
-    """Start a detached runner. Returns (id, None) or (None, reason).
-
-    model: override the deep model for this mission.
-    max_s: hard time cap in seconds; at the cap the mission is aborted (and
-      force-exited if it will not die).
-    then: {"model": ..., "max_s": ..., "task": optional brief}; if the cap
-      is hit and mark_solved(id) was not called, a follow-up mission with
-      these settings starts from the same task and PROGRESS notes.
-    """
-    selfish = is_self_task(task)
-    if selfish and _self_running():
-        return None, "self"
-    mid = f"{int(time.time())}{secrets.randbelow(10**4):04d}"
-    _register(mid, title or _title(task), task)
-    os.makedirs(mdir(mid), exist_ok=True)
-    with open(os.path.join(mdir(mid), "task.json"), "w",
-              encoding="utf-8") as f:
-        json.dump({"task": task, "title": title or _title(task),
-                   "self": selfish, "model": model, "max_s": max_s,
-                   "then": then}, f)
+def _spawn_detached(argv, cwd, log_path):
     flags = 0
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    # the runner's stderr is kept: a runner that dies silently is how a
-    # mission ends up "lost" with no explanation
-    errlog = open(os.path.join(mdir(mid), "runner.log"), "ab")
-    popen = [sys.executable, "-m", "backtalk.mission", "run", mid]
-    kw = dict(cwd=root, close_fds=True, stdin=subprocess.DEVNULL,
+    errlog = open(log_path, "ab")
+    kw = dict(cwd=cwd, close_fds=True, stdin=subprocess.DEVNULL,
               stdout=errlog, stderr=errlog)
     if os.name == "nt":
         # NOT DETACHED_PROCESS: a runner with no console at all makes every
@@ -313,13 +378,293 @@ def launch(task: str, title: str = "", model: str = "", max_s: int = 0,
     try:
         # leave the caller's job object, or the runner dies when a tool
         # call that spawned it is interrupted
-        subprocess.Popen(popen, creationflags=flags
+        subprocess.Popen(argv, creationflags=flags
                          | getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB",
                                    0), **kw)
     except OSError:
-        subprocess.Popen(popen, creationflags=flags, **kw)
-    errlog.close()
-    return mid, None
+        subprocess.Popen(argv, creationflags=flags, **kw)
+    finally:
+        errlog.close()
+
+
+def _spawn(mid):
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    # the runner's stderr is kept: a runner that dies silently is how a
+    # mission ends up "lost" with no explanation
+    _spawn_detached([sys.executable, "-m", "backtalk.mission", "run", mid],
+                    root, os.path.join(mdir(mid), "runner.log"))
+
+
+# ---- the queue ----------------------------------------------------------
+# Every launch is written as "queued" first; pump() then starts whatever may
+# start, under queue.lock so two pumps (a finishing runner, the voice line's
+# 30 s watcher, a launch) never start the same mission twice. A queued
+# mission's mission.json is a stub with status "queued" (no heartbeat);
+# starting it flips the stub to "running" before the runner is spawned.
+
+@contextlib.contextmanager
+def _qlock(wait_s=15):
+    os.makedirs(DIR, exist_ok=True)
+    t0 = time.time()
+    while True:
+        try:
+            os.close(os.open(_Q_LOCK, os.O_CREAT | os.O_EXCL))
+            break
+        except FileExistsError:
+            try:   # a crashed holder left it behind
+                if time.time() - os.path.getmtime(_Q_LOCK) > 30:
+                    os.remove(_Q_LOCK)
+                    continue
+            except OSError:
+                pass
+            if time.time() - t0 > wait_s:
+                raise TimeoutError("mission queue lock is busy")
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        try:
+            os.remove(_Q_LOCK)
+        except OSError:
+            pass
+
+
+def restart_pending():
+    """The deferred restart Restart-Jarvis.ps1 left, or None."""
+    try:
+        with open(RESTART, encoding="utf-8-sig") as f:
+            r = json.load(f)
+        return r if isinstance(r, dict) else {"requested": 0}
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return {"requested": 0}
+
+
+def _fire_restart():
+    pend = restart_pending() or {}
+    # claim it atomically: Restart-Jarvis's fallback waiter races for the same file
+    try:
+        os.replace(RESTART, RESTART + ".firing")
+        os.remove(RESTART + ".firing")
+    except FileNotFoundError:
+        return
+    except OSError:
+        pass
+    args = [str(a) for a in (pend.get("args") or [])
+            if re.fullmatch(r"-?[A-Za-z]+", str(a))]
+    if RESTART_SCRIPT.lower().endswith(".py"):
+        argv = [sys.executable, RESTART_SCRIPT] + args
+    else:
+        shell = shutil.which("pwsh") or shutil.which("powershell") or "pwsh"
+        argv = [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                RESTART_SCRIPT, "-Now"] + args
+    _qlog("restart: no mission running any more, firing the deferred "
+          "restart " + " ".join(args))
+    _spawn_detached(argv, HOME, os.path.join(DIR, "restart.log"))
+
+
+def _start(mid, from_queue):
+    """Flip a queued stub to running and spawn its runner (queue lock held)."""
+    with open(os.path.join(mdir(mid), "task.json"), encoding="utf-8") as f:
+        meta = json.load(f)
+    m = _raw(mid) or {}
+    now = time.time()
+    m.update({"id": mid, "status": "running", "started": now,
+              "updated": now, "from_queue": from_queue,
+              "self": bool(meta.get("self")),
+              "title": meta.get("title") or _title(meta["task"]),
+              "model": meta.get("model") or CFG["deep_model"]})
+    if from_queue:
+        _event(m, "status", "Started from the queue.")
+    _write_state(mid, m)
+    _reg_status(mid, "running")
+    if from_queue:
+        _qlog(f"start {mid} from the queue: {m['title']}")
+    _spawn(mid)
+
+
+def _cancel_locked(mid, why="Cancelled before it started."):
+    m = _raw(mid)
+    if not m or m.get("status") != "queued":
+        return False
+    m["status"] = "cancelled"
+    m["updated"] = time.time()
+    _event(m, "status", why)
+    _write_state(mid, m)
+    _reg_status(mid, "cancelled")
+    _qlog(f"cancel {mid}: {m.get('title', '')}")
+    return True
+
+
+def _pump_locked(fresh=None):
+    started = []
+    if restart_pending():
+        # the restart goes first; whatever is queued resumes after it
+        if not running_list():
+            _fire_restart()
+        return started
+    self_busy = _self_running()
+    for m in queue_list():
+        mid = m["id"]
+        if os.path.exists(os.path.join(mdir(mid), "stop")):
+            _cancel_locked(mid)
+            continue
+        if m.get("self"):
+            if self_busy:
+                continue
+            self_busy = True
+        _start(mid, from_queue=mid != fresh)
+        started.append(mid)
+    return started
+
+
+def pump():
+    """Start every queued mission that may start now; returns their ids.
+    Also fires a deferred restart once no mission is running."""
+    try:
+        with _qlock():
+            return _pump_locked()
+    except TimeoutError:
+        return []
+
+
+def launch(task: str, title: str = "", model: str = "", max_s: int = 0,
+           then: dict = None, queue: bool = True, priority: int = 0,
+           dummy_s: float = 0):
+    """Start a detached runner, or queue it when it may not start yet.
+
+    Returns (id, None) when it started, (id, "queued") when it waits in the
+    queue (another self-edit mission is running, or a restart is pending),
+    or (None, reason) when queue=False and it could not start ("self" or
+    "restart"), the old behaviour.
+    model: override the deep model for this mission.
+    max_s: hard time cap in seconds; at the cap the mission is aborted (and
+      force-exited if it will not die).
+    then: {"model": ..., "max_s": ..., "task": optional brief}; if the cap
+      is hit and mark_solved(id) was not called, a follow-up mission with
+      these settings starts from the same task and PROGRESS notes.
+    priority: higher starts first among queued missions; ties go oldest
+      first.
+    dummy_s: test aid; the runner only pretends to work for that long.
+    """
+    selfish = is_self_task(task)
+    title = title or _title(task)
+    with _qlock():
+        if not queue:
+            if restart_pending():
+                return None, "restart"
+            if selfish and (_self_running()
+                            or any(m.get("self") for m in queue_list())):
+                return None, "self"
+        mid = f"{int(time.time())}{secrets.randbelow(10**4):04d}"
+        now = time.time()
+        os.makedirs(mdir(mid), exist_ok=True)
+        meta = {"task": task, "title": title, "self": selfish,
+                "model": model, "max_s": max_s, "then": then,
+                "priority": int(priority or 0), "queued_at": now}
+        if dummy_s:
+            meta["dummy_s"] = float(dummy_s)
+        with open(os.path.join(mdir(mid), "task.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump(meta, f)
+        stub = {"id": mid, "title": title, "task": _clip(task, 600),
+                "brief": _clip(task, 4000), "self": selfish,
+                "status": "queued", "model": model or CFG["deep_model"],
+                "priority": int(priority or 0), "queued_at": now,
+                "started": now, "updated": now, "events": [],
+                "tools": 0, "explanations": 0, "intent": ""}
+        _write_state(mid, stub)
+        _register(mid, title, task, "queued",
+                  priority=int(priority or 0), queued_at=now)
+        started = _pump_locked(fresh=mid)
+        if mid in started:
+            return mid, None
+        why = ("a restart is pending" if restart_pending()
+               else "a self-edit mission is running")
+        m = _raw(mid) or stub
+        _event(m, "status", f"Queued: {why}. It starts by itself when "
+               "the way is clear.")
+        _write_state(mid, m)
+        _qlog(f"queue {mid} ({why}, priority {int(priority or 0)}): "
+              f"{title}")
+    registry()
+    return mid, "queued"
+
+
+def cancel(mid):
+    """Cancel a queued mission (it never starts). False if not queued."""
+    m = _raw(mid)
+    if not m or m.get("status") != "queued":
+        return False
+    try:
+        with open(os.path.join(mdir(mid), "stop"), "w") as f:
+            f.write("stop")
+    except OSError:
+        return False
+    with _qlock():
+        return _cancel_locked(mid)
+
+
+def _alive(pid):
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        # never os.kill on Windows: signal 0 there TERMINATES the process
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return False
+            return code.value == 259   # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(h)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def recover():
+    """Boot-time sweep: a mission still marked running whose runner is gone
+    (Restart-Jarvis kills the whole process tree) is marked failed, so it
+    neither blocks the self lock nor sits there as 'lost'. Returns the
+    failed missions; mission.resume(id) continues one."""
+    out = []
+    try:
+        names = os.listdir(DIR)
+    except OSError:
+        names = []
+    for n in names:
+        m = _raw(n)
+        if not isinstance(m, dict) or m.get("status") != "running":
+            continue
+        alive = _alive(m.get("pid"))
+        stale = time.time() - m.get("updated", 0) > 45
+        if alive or (alive is None and not stale):
+            continue
+        m["status"] = "failed"
+        m["live"] = None
+        m["updated"] = time.time()
+        _event(m, "error", "Runner gone: killed by a Jarvis restart or a "
+               "crash. mission.resume(id) continues it.")
+        _write_state(n, m)
+        _qlog(f"recover {n}: runner gone, marked failed")
+        out.append(m)
+    try:
+        registry()
+    except Exception:
+        pass
+    return out
 
 
 def resume(mid, note="", model="", max_s=0, then=None):
@@ -362,11 +707,22 @@ def resume(mid, note="", model="", max_s=0, then=None):
 
 
 def stop(mid=None):
-    """Stop one mission by id, or every running one when mid is None."""
-    ids = [mid] if mid else [m["id"] for m in running_list()]
+    """Stop one mission by id (a queued one is cancelled), or every running
+    one AND the whole queue when mid is None."""
+    if mid:
+        ids = [mid]
+    else:
+        ids = [m["id"] for m in running_list()] + [
+            m["id"] for m in queue_list()]
     for i in ids:
         with open(os.path.join(mdir(i), "stop"), "w") as f:
             f.write("stop")
+    try:
+        with _qlock():
+            for i in ids:
+                _cancel_locked(i)
+    except TimeoutError:
+        pass   # the stop files still cancel them at the next pump
     return len(ids)
 
 
@@ -423,7 +779,17 @@ class Mission:
                   "model": meta.get("model") or CFG["deep_model"],
                   "started": time.time(), "updated": time.time(),
                   "intent": "", "live": None, "events": [],
-                  "tools": 0, "explanations": 0}
+                  "tools": 0, "explanations": 0,
+                  "pid": os.getpid(),
+                  "priority": int(meta.get("priority") or 0),
+                  "brief": _clip(meta["task"], 4000)}
+        prev = _raw(mid) or {}
+        if prev.get("queued_at"):
+            # it waited in the queue: keep that history on the card
+            self.m["queued_at"] = prev["queued_at"]
+            self.m["from_queue"] = bool(prev.get("from_queue"))
+            self.m["events"] = list(prev.get("events") or [])[-MAX_EVENTS:]
+            self.seq = max([e.get("n", 0) for e in self.m["events"]] or [0])
         self._tool_idx = {}
         self._think = {}
         self._msg = ""
@@ -609,7 +975,8 @@ def _follow_up(mid, meta, mi):
         "will be killed at it. Original brief: " + meta["task"])
     nid, why = launch(brief, (meta.get("title") or "Mission") + " (follow-up)",
                       then.get("model", ""), int(then.get("max_s") or 0))
-    mi.add("status", f"Follow-up mission {nid} launched." if nid
+    mi.add("status", f"Follow-up mission {nid} queued." if why == "queued"
+           else f"Follow-up mission {nid} launched." if nid
            else f"Follow-up not launched: {why}")
     mi.flush(force=True)
 
@@ -620,6 +987,17 @@ async def run(mid):
     task = meta["task"].strip()
     stop_file = os.path.join(mdir(mid), "stop")
     mi = Mission(mid, meta, asyncio.get_running_loop())
+    if os.path.exists(stop_file):
+        # cancelled in the moment between the queue starting it and now
+        with mi.lock:
+            mi.m["status"] = "cancelled"
+        mi.add("status", "Cancelled before it started.")
+        mi.flush(force=True)
+        _after(mid)
+        return
+    if meta.get("dummy_s"):
+        await _dummy(mid, meta, mi, stop_file)
+        return
     tok = _github_token()
     client = CopilotClient(mode="coding-agent", github=(
         {"token": tok} if tok else {"use_logged_in_user": True}))
@@ -686,6 +1064,7 @@ async def run(mid):
                     mi.m["live"] = None
                 mi.flush(force=True)
                 _follow_up(mid, meta, mi)
+                _after(mid)
                 os._exit(0)
             if time.time() - last_explain >= EXPLAIN_EVERY_S:
                 await explain()
@@ -720,6 +1099,46 @@ async def run(mid):
             await client.stop()
         except Exception:
             pass
+        _after(mid)
+
+
+def _after(mid):
+    """A runner is ending: start whatever the queue was holding back (and a
+    deferred restart once nothing runs). The voice line's watcher pumps
+    every 30 s too, so a runner that dies hard does not stall the queue."""
+    try:
+        registry()
+        pump()
+    except Exception as e:
+        print(time.strftime("%Y-%m-%d %H:%M:%S"), f"pump failed: {e}",
+              file=sys.stderr, flush=True)
+
+
+async def _dummy(mid, meta, mi, stop_file):
+    """Test mode (task.json dummy_s): no agent, just a heartbeat for
+    dummy_s seconds that honours stop like a real run."""
+    mi.add("status", "Dummy mission started (no real work).")
+    mi.flush(force=True)
+    end = time.time() + float(meta["dummy_s"])
+    stopped = False
+    try:
+        while time.time() < end:
+            if os.path.exists(stop_file):
+                stopped = True
+                break
+            with mi.lock:
+                mi.m["intent"] = f"Pretending, {int(end - time.time())} s left"
+                mi._dirty = True
+            mi.flush()
+            await asyncio.sleep(0.5)
+        with mi.lock:
+            mi.m["status"] = "stopped" if stopped else "done"
+            mi.m["live"] = None
+        mi.add("status", "Mission stopped." if stopped
+               else "Mission complete.")
+    finally:
+        mi.flush(force=True)
+        _after(mid)
 
 
 if __name__ == "__main__":
@@ -734,5 +1153,7 @@ if __name__ == "__main__":
             print(f"runner exit {time.ctime()}", flush=True)
     elif cmd == "stop":
         stop(sys.argv[2] if len(sys.argv) > 2 else None)
+    elif cmd == "pump":
+        print(json.dumps({"started": pump()}))
     else:
         print(__doc__)

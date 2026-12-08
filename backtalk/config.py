@@ -44,9 +44,15 @@ DEFAULTS = {
     # ("goodbye <name>" hangs up). Match your agent's actual name.
     "name": "Assistant",
     # Which backend thinks for the voice: "claude" (Claude Code via the
-    # Claude Agent SDK) or "copilot" (GitHub Copilot via the Copilot
-    # SDK, billed to your Copilot subscription). See brain_copilot.py.
+    # Claude Agent SDK), "copilot" (GitHub Copilot via the Copilot
+    # SDK, billed to your Copilot subscription; see brain_copilot.py) or
+    # "cursor" (the Cursor CLI in headless mode; see brain_cursor.py).
     "brain": "claude",
+    # Cursor-brain model ids (Cursor names differ from the ids above; run
+    # `cursor-agent --list-models`). The console's deep/fast switch maps
+    # "deep_model"/"model" onto these when "brain" is "cursor".
+    "cursor_model": "auto",
+    "cursor_deep_model": "claude-opus-5-5-high",
     # The brain. Full model id ON PURPOSE — never a bare alias like
     # "sonnet": the SDK resolves aliases through its own bundled CLI and
     # can silently land on an older model. The fast tier is most of the
@@ -215,6 +221,23 @@ DEFAULTS = {
     # a dead line. The bundled one ships in assets/; a relative path
     # resolves against this repo. Set "" to think in silence.
     "thinking_sound": "assets/thinking.wav",
+    # Live audio toggles. The runtime truth is signals_dir/.voice_prefs
+    # (written by the face/phone buttons, the console phrases and
+    # tools/audio_modes.py, read live, no restart); these are only the
+    # values used while that file lacks a key. silent: nothing is spoken
+    # (PC or phone), text still reaches the feed. mute_thinking: no
+    # thinking sound (backtalk's ffplay and the face's browser player).
+    # mute_missions: mission start/finish announcements stay text-only.
+    "audio_defaults": {"silent": False, "mute_thinking": False,
+                       "mute_missions": False},
+    # Diagnostic trace of every voice turn (backtalk/vtrace.py): one JSON
+    # line per event (message in, interrupt, brain, speak + PC/phone
+    # routing, clip published) to voice_trace_file, rotated at 5 MB x 3.
+    # Metadata only: message text is logged only with voice_trace_text.
+    # Summarise with tools/voice_trace_report.py.
+    "voice_trace": True,
+    "voice_trace_text": False,
+    "voice_trace_file": "",
     # Spoken lines. {name} is replaced with "name" above.
     "greeting": "Voice line online. Hold {ptt_key} and talk to me.",
     # Spoken instead of "greeting" when mic_mode is "open", where telling
@@ -299,7 +322,19 @@ DISCIPLINE = (
     "(or medium, high, max), and 'usage report'. You cannot flip "
     "these live yourself, so when asked, give the person the exact "
     "phrase to SAY. Editing backtalk.json only changes the default "
-    "for the NEXT launch."
+    "for the NEXT launch. AUDIO MODES are the exception: you CAN flip "
+    "them yourself, live, and should whenever the person asks (e.g. "
+    "'go silent, I'm gaming', 'kill the thinking sound') instead of "
+    "telling them to lower the volume. Run: python "
+    "D:/opt/src/Jarvis/tools/audio_modes.py set silent on|off, set "
+    "think on|off, set missions on|off, or get. Silent mode means "
+    "nothing is spoken on the PC or the phone, but your replies still "
+    "show as text in the chat feed and missions and SMS keep working; "
+    "think off mutes the sound played while you work; missions off "
+    "keeps mission announcements text-only. The person can also say "
+    "'silent mode on' / 'silent mode off', 'think sound on' / 'think "
+    "sound off', 'mission announcements on' / 'mission announcements "
+    "off', or tap the speaker and bell icons by the settings gear."
 )
 
 

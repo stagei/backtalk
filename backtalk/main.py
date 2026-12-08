@@ -32,6 +32,11 @@ to the fast model" / "set effort to low" (or medium, high, max) /
 "usage report" / "go hands free" and "push to talk mode" (the MIC) /
 "stop asking for permission" and "start asking again" (permissions,
 called auto-approve, a different axis than the microphone on purpose).
+Live audio toggles: "silent mode on" / "silent mode off" (nothing
+spoken on PC or phone, text still in the feed), "think sound on" /
+"think sound off", "mission announcements on" / "off". The same switches
+live in .voice_prefs, on the face and phone buttons, and in
+tools/audio_modes.py for the agent and scripts.
 And with permission_mode "ask" (the default), gated tool calls ASK OUT
 LOUD and your spoken yes or no decides them; any other answer is
 passed back to the agent as the reason.
@@ -62,11 +67,15 @@ import threading
 import time
 
 from backtalk import signals
+from backtalk import vtrace
 from backtalk.config import CFG
 
 if CFG.get("brain") == "copilot":
     from backtalk import brain_copilot as _brain_mod
     from backtalk.brain_copilot import CopilotBrain as WarmBrain
+elif CFG.get("brain") == "cursor":
+    from backtalk import brain_cursor as _brain_mod
+    from backtalk.brain_cursor import CursorBrain as WarmBrain
 else:
     from backtalk import brain as _brain_mod
     from backtalk.brain import WarmBrain
@@ -336,6 +345,24 @@ CONSOLE_VERBS = {
                   "auto approve mode"),
     "ask":       ("start asking again", "ask before acting",
                   "ask for permission again"),
+    # Live audio toggles (.voice_prefs; tools/audio_modes.py flips the same)
+    "silenton":  ("silent mode on", "silent mode", "go silent",
+                  "turn on silent mode", "enable silent mode"),
+    "silentoff": ("silent mode off", "end silent mode", "speak again",
+                  "turn off silent mode", "disable silent mode"),
+    "thinkon":   ("think sound on", "thinking sound on",
+                  "turn on the thinking sound", "turn on the think sound"),
+    "thinkoff":  ("think sound off", "thinking sound off",
+                  "turn off the thinking sound", "turn off the think sound"),
+    "missionson":  ("mission announcements on", "announce missions"),
+    "missionsoff": ("mission announcements off", "mute mission announcements",
+                    "stop announcing missions"),
+}
+AUDIO_VERBS = {
+    "silenton": ("silent", True), "silentoff": ("silent", False),
+    "thinkon": ("mute_thinking", False), "thinkoff": ("mute_thinking", True),
+    "missionson": ("mute_missions", False),
+    "missionsoff": ("mute_missions", True),
 }
 _EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
@@ -385,6 +412,10 @@ def mission_match(text):
                 "cancel the mission", "stop all missions",
                 "stop the missions", "abort all missions"):
         return ("stop", "")
+    if norm in ("clear the mission queue", "clear the queue",
+                "cancel the queued missions", "cancel all queued missions",
+                "empty the mission queue", "clear the missions queue"):
+        return ("clearqueue", "")
     if norm in ("mission status", "missions status", "status of the missions",
                 "how are the missions doing", "check the missions"):
         return ("status", "")
@@ -408,9 +439,12 @@ def _mission_status_line(mission):
     allm = mission.all_missions(2 * 3600)
     done = [m for m in allm if m["status"] == "done"]
     bad = [m for m in allm if m["status"] in ("failed", "lost", "stopped")]
+    queued = mission.queue_list()
     if not allm:
         return "No missions, sir."
     parts = [f"{len(run)} running"]
+    if queued:
+        parts.append(f"{len(queued)} queued")
     if done:
         parts.append(f"{len(done)} finished")
     if bad:
@@ -418,18 +452,28 @@ def _mission_status_line(mission):
     line = ", ".join(parts) + "."
     for m in run[:3]:
         line += f" {m.get('title', 'a mission')}: {m.get('intent') or 'working'}."
+    if queued:
+        line += " Next in the queue: " + queued[0].get("title", "a mission") + "."
+    if mission.restart_pending():
+        line += " A restart is waiting for the running missions to finish."
     return line
 
 
 async def mission_watch(mouth, signals):
-    """Every 30 s compare mission states; announce each one that ends.
-    Missing heartbeats flip a run to 'lost' (mission.read) so a dead
-    runner never stays 'running' on the canvas."""
+    """Every 30 s: recover dead runs (first pass, after a restart), pump the
+    queue, and announce transitions: a queued mission that started, and
+    every mission that ended. Missing heartbeats flip a run to 'lost'
+    (mission.read) so a dead runner never stays 'running' on the canvas."""
     from backtalk import mission
     seen = {}
     first = True
+    last_restart = None
     while True:
         try:
+            if first:
+                for m in await asyncio.to_thread(mission.recover):
+                    log(f"[mission] recovered dead run: {m.get('title')}")
+            started = await asyncio.to_thread(mission.pump)
             reg = mission.registry()
             if first:
                 for e in reg:
@@ -438,22 +482,97 @@ async def mission_watch(mouth, signals):
                 if run:
                     signals.feed("sys", "Running missions: " + ", ".join(
                         f"{e['num']} {e['title']}" for e in run))
+                q = [e for e in reg if e["status"] == "queued"]
+                if q:
+                    signals.feed("sys", "Queued missions: " + ", ".join(
+                        f"{e['num']} {e['title']}" for e in q))
+            says = []
             for m in mission.all_missions(3600):
                 prev = seen.get(m["id"])
-                seen[m["id"]] = m["status"]
-                if first or prev != "running" or m["status"] == "running":
+                cur = m["status"]
+                seen[m["id"]] = cur
+                if first or prev == cur or prev is None and \
+                        m["id"] not in started:
                     continue
                 title = m.get("title", "A mission")
+                if prev in ("queued", None) and cur != "cancelled" and (
+                        m.get("from_queue") or m["id"] in started):
+                    signals.feed("sys", f"Mission {title}: started from "
+                                 "the queue.")
+                    says.append(f"Mission {title} started from the queue.")
+                if cur == "cancelled":
+                    signals.feed("sys", f"Mission {title}: cancelled.")
+                    continue
+                if prev not in ("running", "queued", None) or \
+                        cur in ("running", "queued"):
+                    continue
                 word = {"done": "finished", "failed": "failed",
                         "lost": "lost contact", "stopped": "was stopped"
-                        }.get(m["status"], m["status"])
+                        }.get(cur, cur)
                 signals.feed("sys", f"Mission {title}: {word}.")
-                if not mouth.speaking:
-                    mouth.say(f"Mission {title} {word}.")
+                says.append(f"Mission {title} {word}.")
+            pend = mission.restart_pending()
+            stamp = pend and pend.get("requested")
+            if stamp != last_restart:
+                if pend:
+                    signals.feed("sys", "Restart pending: it runs as soon "
+                                 "as the running missions finish.")
+                last_restart = stamp
+            if says and not mouth.speaking and \
+                    not signals.pref("mute_missions"):
+                mouth.say(" ".join(says), feed_kind=None)
         except Exception as e:
             log(f"[mission] watcher: {e}")
         first = False
         await asyncio.sleep(30)
+
+
+async def audio_watch(mouth, signals):
+    """Silent mode can be flipped from anywhere (face, phone, console
+    phrase, tools/audio_modes.py). Going on cuts any speech in flight;
+    going off says one short line and never replays what was missed."""
+    was = signals.pref("silent")
+    while True:
+        await asyncio.sleep(1)
+        try:
+            now = signals.pref("silent")
+            if now and not was:
+                mouth.shut_up()
+                signals.static_stop()
+                log("[audio] silent mode on")
+            elif was and not now:
+                log("[audio] silent mode off")
+                mouth.say("Back online, sir.")
+            was = now
+        except Exception as e:
+            log(f"[audio] watcher: {e}")
+
+
+def run_audio_verb(verb, mouth, signals):
+    """Flip one live audio toggle and confirm it. Silent mode confirms in
+    text only going on; going off it speaks one short line and never
+    replays what was missed."""
+    key, val = AUDIO_VERBS[verb]
+    was = signals.pref(key)
+    signals.set_prefs(**{key: val})
+    log(f"[console] {key} -> {val}")
+    if key == "silent":
+        if val:
+            mouth.shut_up()
+            signals.static_stop()
+            signals.feed("sys", "Silent mode on: replies are text only.")
+            signals.set_state("idle")
+        elif not was:
+            mouth.say("I'm not in silent mode, sir.")
+        # turning it off: audio_watch says "Back online" for every path
+        return
+    if key == "mute_thinking":
+        if val:
+            signals.static_stop()
+        mouth.say("Thinking sound off." if val else "Thinking sound on.")
+        return
+    mouth.say("Mission announcements muted. They still show in the feed."
+              if val else "Mission announcements on.")
 
 
 def _write_config_key(key, value):
@@ -704,8 +823,23 @@ def _inbox_reader(q: "queue.Queue[str]"):
             line = _join_paste(line)
             if line:
                 print(f"[chat]   {line}", flush=True)
-                q.put(line)
+                # The gateway touches last_phone just before proxying a
+                # phone /say, so a fresh one means this line came from the
+                # phone page (typed or Siri dictation look the same here).
+                age = _last_phone_age()
+                q.put(vtrace.tag(line, "phone_text"
+                                 if age is not None and age < 5.0
+                                 else "pc_chatbar", phone_age=age))
         time.sleep(0.25)
+
+
+def _last_phone_age():
+    import os
+    try:
+        return round(time.time() - os.path.getmtime(os.path.join(
+            CFG["signals_dir"], ".voice_remote", "last_phone")), 2)
+    except OSError:
+        return None
 
 
 async def speak_reply(brain: WarmBrain, mouth: Mouth, text: str):
@@ -713,6 +847,9 @@ async def speak_reply(brain: WarmBrain, mouth: Mouth, text: str):
     2-sentence breaths — fuller chunks get livelier prosody (single
     short sentences come out flat)."""
     t0 = time.time()
+    cid = vtrace.current()
+    vtrace.trace("brain_start", cid=cid)
+    n_sent = [0]
     first = True
     batch: list[str] = []
     pending: list[str] = []          # directions waiting for their chunk
@@ -736,17 +873,21 @@ async def speak_reply(brain: WarmBrain, mouth: Mouth, text: str):
             return
         signals.feed("agent", s)
         last[0] = s
+        n_sent[0] += 1
         if first:
             log(f"[{NAME}] ({time.time()-t0:.1f}s to first) {s}"
                 + (f"  <directions: {pending}>" if pending else ""))
-            mouth.say_chunk(s, pending)
+            vtrace.trace("brain_first", cid=cid,
+                         latency=round(time.time() - t0, 2),
+                         **vtrace.text_fields(s))
+            mouth.say_chunk(s, pending, cid=cid)
             pending = []
             first = False
         else:
             log(f"[{NAME}] {s}" + (f"  <directions: {pending}>" if pending else ""))
             batch.append(s)
             if len(batch) >= 2:
-                mouth.say_chunk(" ".join(batch), pending)
+                mouth.say_chunk(" ".join(batch), pending, cid=cid)
                 pending = []
                 batch = []
 
@@ -754,8 +895,10 @@ async def speak_reply(brain: WarmBrain, mouth: Mouth, text: str):
         async for sentence in brain.ask_stream(text):
             emit(sentence)
         if batch:
-            mouth.say_chunk(" ".join(batch), pending)
+            mouth.say_chunk(" ".join(batch), pending, cid=cid)
             pending = []
+        vtrace.trace("brain_end", cid=cid, sentences=n_sent[0],
+                     secs=round(time.time() - t0, 2))
         if last[0].rstrip("\"')").endswith("?"):
             # the reply ended on a question: a face opens its chat bar
             signals.set_ask("question", last[0])
@@ -765,6 +908,8 @@ async def speak_reply(brain: WarmBrain, mouth: Mouth, text: str):
             signals.static_stop()
             signals.set_state("idle")
     except asyncio.CancelledError:
+        vtrace.trace("brain_cancelled", cid=cid, sentences=n_sent[0],
+                     secs=round(time.time() - t0, 2))
         try:
             await brain.interrupt()
         except Exception:
@@ -843,8 +988,9 @@ async def amain():
         kind = ("timed out" if isinstance(e, asyncio.TimeoutError)
                 else f"failed: {e!r}"[:220])
         log(f"[backtalk] BRAIN CONNECT {kind}")
-        _who = ("GitHub Copilot" if CFG.get("brain") == "copilot"
-                else "Claude Code")
+        _who = {"copilot": "GitHub Copilot",
+                "cursor": "Cursor CLI"}.get(CFG.get("brain"),
+                                            "Claude Code")
         mouth.say("Bad news. The voice and the face are fine, but I "
                   f"couldn't reach my brain, the {_who} session. "
                   "Check this window for the error. The usual causes: "
@@ -874,6 +1020,7 @@ async def amain():
     smsbridge.start()
     typed_fut: asyncio.Future | None = None
     mission_task = asyncio.create_task(mission_watch(mouth, signals))
+    audio_task = asyncio.create_task(audio_watch(mouth, signals))
     async def run_console(verb):
         """One voice-console verb. The current reply was already
         cancelled and awaited by handle(); the pipe gets drained here
@@ -887,6 +1034,10 @@ async def amain():
             signals.set_state("idle")
 
     async def _run_console_inner(verb):
+        if verb in AUDIO_VERBS:
+            # Audio toggles touch no conversation: skip the brain reset.
+            run_audio_verb(verb, mouth, signals)
+            return
         _deny_pending()
         await brain.reset_turn()
         say_after = None
@@ -1012,6 +1163,16 @@ async def amain():
         when the utterance STARTED (the PTT press), so an answer can be
         told apart from speech that began before the ask even existed."""
         nonlocal speak_task
+        if not isinstance(text, vtrace.Line):
+            text = vtrace.tag(text, "internal")
+        busy = bool(speak_task and not speak_task.done())
+        vtrace.set_current(text.cid)
+        vtrace.trace("handle", cid=text.cid, source=text.source,
+                     waited=round(time.time() - text.t_in, 2),
+                     typed_q=typed_q.qsize(), reply_running=busy,
+                     mouth_speaking=mouth.speaking,
+                     route_now="phone" if remote.routing() else "pc",
+                     why=remote.routing_info())
         log(f"[you]    {text}")
         signals.feed("you", text)
         signals.clear_ask("question")
@@ -1058,6 +1219,8 @@ async def amain():
             return False
         if speak_task and not speak_task.done():
             log("[turn] interrupted mid-reply by new input")
+            vtrace.trace("interrupt", cid=text.cid, by="new_input",
+                         source=text.source)
             signals.feed("sys", "Interrupted.")
             _deny_pending()          # an ask never outlives its turn
             speak_task.cancel()
@@ -1084,19 +1247,35 @@ async def amain():
             from backtalk import mission
             kind, arg = mcmd
             if kind == "start":
-                mid, why = mission.launch(arg)
-                if mid:
+                mid, why = await asyncio.to_thread(mission.launch, arg)
+                if mid and why == "queued":
+                    pos = next((i for i, m in enumerate(
+                        mission.queue_list(), 1) if m["id"] == mid), 1)
+                    mouth.say(
+                        f"Queued, number {pos} in line. "
+                        + ("A restart is pending; it starts after that."
+                           if mission.restart_pending() else
+                           "Another mission is working on Jarvis itself; "
+                           "this one starts by itself when it finishes."))
+                elif mid:
                     n = len(mission.running_list())
                     mouth.say(f"Mission launched. {n} running now. Watch "
                               "the icons top left, sir.")
                 else:
-                    mouth.say("Another mission is already working on "
-                              "Jarvis itself. Only one of those at a "
-                              "time. Research missions are unlimited.")
+                    mouth.say("That mission could not start, sir.")
             elif kind == "stop":
-                n = mission.stop()
-                mouth.say(f"Stopping {n} mission{'s' if n != 1 else ''}."
+                q = len(mission.queue_list())
+                n = await asyncio.to_thread(mission.stop)
+                mouth.say(f"Stopping {n - q} mission{'s' if n - q != 1 else ''}"
+                          + (f" and clearing {q} queued." if q else ".")
                           if n else "Nothing is running.")
+            elif kind == "clearqueue":
+                q = mission.queue_list()
+                for m in q:
+                    await asyncio.to_thread(mission.cancel, m["id"])
+                mouth.say(f"Cleared {len(q)} queued mission"
+                          f"{'s' if len(q) != 1 else ''}." if q
+                          else "The queue is empty, sir.")
             elif kind == "tell":
                 run = mission.running_list()
                 if run and mission.tell(run[-1]["id"], arg):
@@ -1125,7 +1304,10 @@ async def amain():
         # that fired in the meantime resolves first, or the drain would
         # wait on a ResultMessage the CLI is withholding for an answer.
         _deny_pending()
+        t_rs = time.time()
         await brain.reset_turn()
+        vtrace.trace("brain_reset", cid=text.cid,
+                     secs=round(time.time() - t_rs, 2))
         speak_task = asyncio.create_task(speak_reply(brain, mouth, text))
         return True
 
@@ -1173,6 +1355,8 @@ async def amain():
                 waiters, return_when=asyncio.FIRST_COMPLETED)
             if typed_fut in done:
                 text = typed_fut.result(); typed_fut = None
+                if text and not isinstance(text, vtrace.Line):
+                    text = vtrace.tag(text, "pc_terminal")
                 if text and not await handle(text):
                     return
                 continue
@@ -1198,6 +1382,7 @@ async def amain():
                     continue             # captured before a switch
                 if text:
                     remote.mark_pc()
+                    text = vtrace.tag(text, "pc_mic")
                 if text and not await handle(text):
                     return
                 continue
@@ -1208,6 +1393,7 @@ async def amain():
                              and not _PERM["fut"].done())
                 if speak_task and not speak_task.done() and not perm_wait:
                     log("[turn] interrupted mid-reply — key pressed")
+                    vtrace.trace("interrupt", by="ptt_key")
                     signals.feed("sys", "Interrupted.")
                     speak_task.cancel()          # the button = interrupt
                 # During a permission ask the TURN stays alive; the
@@ -1244,6 +1430,7 @@ async def amain():
                     signals.set_state("idle")
                     continue
                 remote.mark_pc()
+                text = vtrace.tag(text, "pc_ptt")
                 if not await handle(text, spoke_from=press_t):
                     return
     except KeyboardInterrupt:
