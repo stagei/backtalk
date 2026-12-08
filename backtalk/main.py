@@ -67,6 +67,9 @@ from backtalk.config import CFG
 if CFG.get("brain") == "copilot":
     from backtalk import brain_copilot as _brain_mod
     from backtalk.brain_copilot import CopilotBrain as WarmBrain
+elif CFG.get("brain") == "cursor":
+    from backtalk import brain_cursor as _brain_mod
+    from backtalk.brain_cursor import CursorBrain as WarmBrain
 else:
     from backtalk import brain as _brain_mod
     from backtalk.brain import WarmBrain
@@ -843,8 +846,9 @@ async def amain():
         kind = ("timed out" if isinstance(e, asyncio.TimeoutError)
                 else f"failed: {e!r}"[:220])
         log(f"[backtalk] BRAIN CONNECT {kind}")
-        _who = ("GitHub Copilot" if CFG.get("brain") == "copilot"
-                else "Claude Code")
+        _who = {"copilot": "GitHub Copilot",
+                "cursor": "Cursor CLI"}.get(CFG.get("brain"),
+                                            "Claude Code")
         mouth.say("Bad news. The voice and the face are fine, but I "
                   f"couldn't reach my brain, the {_who} session. "
                   "Check this window for the error. The usual causes: "

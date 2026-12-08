@@ -44,9 +44,15 @@ DEFAULTS = {
     # ("goodbye <name>" hangs up). Match your agent's actual name.
     "name": "Assistant",
     # Which backend thinks for the voice: "claude" (Claude Code via the
-    # Claude Agent SDK) or "copilot" (GitHub Copilot via the Copilot
-    # SDK, billed to your Copilot subscription). See brain_copilot.py.
+    # Claude Agent SDK), "copilot" (GitHub Copilot via the Copilot
+    # SDK, billed to your Copilot subscription; see brain_copilot.py) or
+    # "cursor" (the Cursor CLI in headless mode; see brain_cursor.py).
     "brain": "claude",
+    # Cursor-brain model ids (Cursor names differ from the ids above; run
+    # `cursor-agent --list-models`). The console's deep/fast switch maps
+    # "deep_model"/"model" onto these when "brain" is "cursor".
+    "cursor_model": "auto",
+    "cursor_deep_model": "claude-opus-5-5-high",
     # The brain. Full model id ON PURPOSE — never a bare alias like
     # "sonnet": the SDK resolves aliases through its own bundled CLI and
     # can silently land on an older model. The fast tier is most of the
