@@ -157,7 +157,7 @@ def _sweep_orphan_espeak_tempdirs():
 def warm():
     """Load the Kokoro pipeline (first call downloads the model to the
     HF cache). Called at startup while the greeting text is composed."""
-    global _pipe
+    global _pipe, _no_tried
     with _pipe_lock:
         if _pipe is None:
             _ensure_espeak()
@@ -173,7 +173,182 @@ def warm():
                 f"voice {CFG['voice']})...")
             _pipe = KPipeline(lang_code=lang)
             log("[mouth] voice ready")
+    if str(CFG.get("voice_language") or "en") in ("no", "auto") \
+            and _no is None and not _no_tried:
+        _no_tried = True
+        # in the background, so the (English) greeting is not held up
+        threading.Thread(target=_warm_no_quiet, daemon=True).start()
     return _pipe
+
+
+def _warm_no_quiet():
+    try:
+        warm_no()
+    except Exception as e:
+        log(f"[mouth] Norwegian voice unavailable ({str(e)[:120]}); "
+            f"replies stay in the English voice")
+
+
+# ---------------------------------------------------------------------------
+# Live tuning (voice_tuning.py). The worker thread sets these right before
+# each chunk is synthesized; every model call happens on that same thread.
+_F0 = {"expr": 1.0, "shift_st": 0.0}
+
+
+def _hook_f0(model):
+    """Wrap Kokoro's pitch predictor so the voice panel can widen the pitch
+    contour around its median (expressiveness) and shift it (semitones).
+    The decoder then renders the new pitch with the same timbre. At expr 1
+    and shift 0 the predictor's own output is returned untouched, so a
+    hooked model at the defaults is the unhooked model."""
+    pred = model.predictor
+    if getattr(pred, "_bt_f0_hooked", False):
+        return
+    import torch
+    orig = pred.F0Ntrain
+
+    def f0ntrain(x, s):
+        f0, n = orig(x, s)
+        expr, shift = _F0["expr"], _F0["shift_st"]
+        if expr == 1.0 and shift == 0.0:
+            return f0, n
+        voiced = f0 > 40
+        if voiced.any():
+            med = f0[voiced].median()
+            g = med * (f0.clamp(min=1e-3) / med) ** expr * 2 ** (shift / 12)
+            f0 = torch.where(voiced, g, f0)
+        return f0, n
+
+    pred.F0Ntrain = f0ntrain
+    pred._bt_f0_hooked = True
+
+
+def _tuning(lang: str, override=None) -> dict:
+    from backtalk import voice_tuning
+    try:
+        return voice_tuning.get(lang, override)
+    except Exception as e:
+        log(f"[mouth] tuning unreadable ({e}), using defaults")
+        return voice_tuning.defaults(lang)
+
+
+def _apply_f0(t: dict, model):
+    expr, shift = float(t["expr"]), float(t["pitch_st"])
+    if expr != 1.0 or shift != 0.0:
+        _hook_f0(model)
+    _F0["expr"], _F0["shift_st"] = expr, shift
+
+
+def _silence(ms: float) -> np.ndarray:
+    return np.zeros(int(KOKORO_RATE * ms / 1000), dtype=np.int16)
+
+
+# The Norwegian engine: a Kokoro-82M fine-tune driven directly (KModel), with
+# its own Norwegian phonemizer. Loaded only when the language asks for it.
+_no = None
+_no_tried = False
+_no_lock = threading.Lock()
+_ESPEAK_BINS = (r"C:\Program Files\eSpeak NG\espeak-ng.exe",
+                r"C:\Program Files (x86)\eSpeak NG\espeak-ng.exe")
+# The Norwegian phonemizer reads "sir" as "sier"; spelled the Norwegian way
+# it comes out as the English word.
+_NO_RESPELL = ((re.compile(r"\bsir\b"), "sør"), (re.compile(r"\bSir\b"), "Sør"))
+_NO_MAX_PH = 500     # Kokoro's hard limit is 510 phonemes per call
+
+
+def warm_no():
+    """Load the Norwegian model (CPU, ~330 MB, a few seconds)."""
+    global _no
+    from backtalk import voice_tuning
+    with _no_lock:
+        if _no is not None:
+            return _no
+        d = voice_tuning.no_model_dir()
+        if d is None:
+            raise RuntimeError("no_model_dir is not set or incomplete")
+        if not os.environ.get("ESPEAK_NG_BIN"):
+            for b in _ESPEAK_BINS:
+                if os.path.exists(b):
+                    os.environ["ESPEAK_NG_BIN"] = b
+                    break
+        if str(d) not in sys.path:
+            sys.path.insert(0, str(d))
+        from kokoro import KModel
+        from g2p_no import NorwegianG2P
+        pth = sorted(d.glob("*.pth"))[0]
+        log(f"[mouth] loading Norwegian voice ({pth.name})...")
+        # config + model given: KModel reads both from disk, no download
+        model = KModel(repo_id="empiriolabsai/canora-norwegian",
+                       config=str(d / "config.json"), model=str(pth)).eval()
+        _no = {"model": model, "g2p": NorwegianG2P(), "packs": {}, "dir": d}
+        log("[mouth] Norwegian voice ready")
+        return _no
+
+
+def _no_pack(name: str):
+    import torch
+    packs = _no["packs"]
+    if name not in packs:
+        packs[name] = torch.load(_no["dir"] / f"voices_{name}.pt",
+                                 weights_only=True)
+    return packs[name]
+
+
+def _no_phonemes(text: str) -> list[str]:
+    """One sentence -> phoneme strings, each within Kokoro's limit. An
+    over-long sentence is cut at a comma, else between words."""
+    ph = _no["g2p"](text)[0]
+    if len(ph) <= _NO_MAX_PH:
+        return [ph] if ph.strip() else []
+    cut = text.rfind(", ", 0, len(text) // 2 + len(text) // 4)
+    if cut <= 0:
+        cut = text.rfind(" ", 0, len(text) // 2 + 1)
+    if cut <= 0:
+        return [ph[:_NO_MAX_PH]]
+    return _no_phonemes(text[:cut + 1]) + _no_phonemes(text[cut + 1:])
+
+
+def _stream_norwegian(text: str, t: dict):
+    """Norwegian text -> int16 PCM at 24kHz, a sentence at a time."""
+    import torch
+    warm_no()
+    model = _no["model"]
+    _apply_f0(t, model)
+    for rx, rep in _NO_RESPELL:
+        text = rx.sub(rep, text)
+    pack = _no_pack(t["voice"])
+    b = float(t["blend"])
+    if b > 0 and t.get("blend_voice") and t["blend_voice"] != t["voice"]:
+        pack = (1 - b) * pack + b * _no_pack(t["blend_voice"])
+    gap = _silence(t["pause_ms"])
+    first = True
+    for sentence in split_sentences(text):
+        for ph in _no_phonemes(sentence):
+            if not first and gap.size:
+                yield gap
+            first = False
+            with torch.inference_mode():
+                a = model(ph, pack[len(ph) - 1], float(t["speed"]))
+            a = np.asarray(a.float().cpu().numpy(), dtype=np.float32)
+            if a.size:
+                yield (np.clip(a, -1.0, 1.0) * 32767).astype(np.int16)
+    if not first and gap.size:
+        yield gap
+
+
+_en_blends: dict = {}
+
+
+def _en_voice(pipe, t: dict):
+    b = float(t["blend"])
+    if b <= 0 or not t.get("blend_voice") or t["blend_voice"] == t["voice"]:
+        return t["voice"]
+    key = (t["voice"], t["blend_voice"], round(b, 3))
+    if key not in _en_blends:
+        _en_blends.clear()
+        _en_blends[key] = ((1 - b) * pipe.load_voice(t["voice"])
+                           + b * pipe.load_voice(t["blend_voice"]))
+    return _en_blends[key]
 
 
 def split_sentences(text: str) -> list[str]:
@@ -181,17 +356,27 @@ def split_sentences(text: str) -> list[str]:
     return parts or ([text.strip()] if text.strip() else [])
 
 
-def _stream_kokoro(text: str):
-    """One sentence -> int16 PCM chunks at 24kHz, in-process."""
+def _stream_kokoro(text: str, t: dict | None = None):
+    """One sentence -> int16 PCM chunks at 24kHz, in-process. With the
+    default tuning this is exactly the old call: the configured voice and
+    speed, one pipeline call, no pauses, no pitch work."""
     pipe = warm()
-    try:
-        speed = float(CFG.get("speed") or 1.0)
-    except (TypeError, ValueError):
-        speed = 1.0
-    for _, _, audio in pipe(text, voice=CFG["voice"], speed=speed):
-        a = np.asarray(audio, dtype=np.float32)
-        if a.size:
-            yield (np.clip(a, -1.0, 1.0) * 32767).astype(np.int16)
+    t = t or _tuning("en")
+    if pipe.model is not None:
+        _apply_f0(t, pipe.model)
+    voice = _en_voice(pipe, t)
+    speed = float(t["speed"]) or 1.0
+    gap = _silence(t["pause_ms"])
+    parts = split_sentences(text) if gap.size else [text]
+    for i, part in enumerate(parts):
+        if i and gap.size:
+            yield gap
+        for _, _, audio in pipe(part, voice=voice, speed=speed):
+            a = np.asarray(audio, dtype=np.float32)
+            if a.size:
+                yield (np.clip(a, -1.0, 1.0) * 32767).astype(np.int16)
+    if gap.size:
+        yield gap
 
 
 def _stream_elevenlabs(text: str, timeout: float):
@@ -317,11 +502,29 @@ def _elevenlabs_ready() -> bool:
                 and _get_elevenlabs_key())
 
 
-def synth_stream(text: str, timeout: float = 30.0):
+def synth_stream(text: str, timeout: float = 30.0, lang: str = "en",
+                 tune: dict | None = None):
     """One sentence -> yields (sample_rate, pcm_chunk) as the TTS
     renders. ElevenLabs when configured, Kokoro otherwise — and Kokoro
-    as the fallback on ANY ElevenLabs failure. Degrade, never mute."""
-    if _elevenlabs_ready():
+    as the fallback on ANY ElevenLabs failure. Degrade, never mute.
+
+    lang "no" speaks with the local Norwegian voice (never ElevenLabs);
+    if that voice cannot load, the English voice reads the text rather
+    than nothing. `tune` is a one-off override of the saved tuning (the
+    face's Test voice button)."""
+    if lang == "no":
+        got = False
+        try:
+            for pcm in _stream_norwegian(text, _tuning("no", tune)):
+                got = True
+                yield KOKORO_RATE, pcm
+            return
+        except Exception as e:
+            if got:
+                raise
+            log(f"[mouth] Norwegian voice failed ({str(e)[:80]}) — "
+                f"falling back to {CFG['voice']}")
+    if tune is None and _elevenlabs_ready():
         try:
             for pcm in _stream_elevenlabs(text, timeout):
                 yield EL_RATE, pcm
@@ -329,7 +532,7 @@ def synth_stream(text: str, timeout: float = 30.0):
         except Exception as e:
             log(f"[mouth] elevenlabs failed ({str(e)[:60]}) — "
                 f"falling back to {CFG['voice']}")
-    for pcm in _stream_kokoro(text):
+    for pcm in _stream_kokoro(text, _tuning("en", tune if lang == "en" else None)):
         yield KOKORO_RATE, pcm
 
 
@@ -351,16 +554,18 @@ class Mouth:
     def speaking(self) -> bool:
         return self._speaking.is_set()
 
-    def say(self, text: str, feed_kind: str | None = "agent"):
+    def say(self, text: str, feed_kind: str | None = "agent",
+            lang: str = "en", tune: dict | None = None):
         """Queue text (split to sentences) for speech. feed_kind tags the
-        line for a face's chat bar (None keeps it off the feed)."""
+        line for a face's chat bar (None keeps it off the feed). lang picks
+        the voice ("en" or "no"); tune overrides the saved tuning once."""
         if feed_kind:
             from backtalk import signals
             signals.feed(feed_kind, text)
         if self._silent():
             return
         for s in split_sentences(text):
-            self._q.put((s, None))
+            self._q.put((s, None, lang, tune))
 
     def _silent(self) -> bool:
         """Silent mode (a UI toggle): replies stay in the chat panel and are
@@ -373,7 +578,7 @@ class Mouth:
         signals.reply_done()
         return True
 
-    def say_chunk(self, text: str, directions=None):
+    def say_chunk(self, text: str, directions=None, lang: str = "en"):
         """Queue text as ONE TTS request, no sentence splitting — fuller
         chunks get livelier prosody (single short sentences come out
         dull).
@@ -383,7 +588,15 @@ class Mouth:
         is why they travel with it instead of firing at parse time."""
         text = text.strip()
         if text and not self._silent():
-            self._q.put((text, directions or None))
+            self._q.put((text, directions or None, lang, None))
+
+    def test(self, text: str, lang: str = "en", tune: dict | None = None):
+        """The voice panel's Test button: speak once with unsaved tuning.
+        Not on the chat feed, and heard even in silent mode (it was asked
+        for)."""
+        text = text.strip()
+        if text:
+            self._q.put((text, None, lang, tune or {}))
 
     def shut_up(self):
         """Barge-in: stop current playback and flush everything queued."""
@@ -413,7 +626,9 @@ class Mouth:
         from backtalk import signals
         while True:
             item = self._q.get()
-            sentence, directions = item if isinstance(item, tuple) else (item, None)
+            if not isinstance(item, tuple):
+                item = (item,)
+            sentence, directions, lang, tune = (item + (None, "en", None))[:4]
             if not sentence:
                 continue
             self._stop.clear()
@@ -422,7 +637,7 @@ class Mouth:
             signals.static_stop()     # thinking sound dies when speech starts
             signals.set_state("speaking")
             try:
-                self._play_stream(sentence, directions)
+                self._play_stream(sentence, directions, lang=lang, tune=tune)
             except Exception as e:
                 log(f"[mouth] synth/play error: {e}")
             finally:
@@ -484,12 +699,13 @@ class Mouth:
         self._out_rate = None
 
     def _play_stream(self, sentence: str, directions=None, block: int = 2205,
-                     prebuffer_s: float = 0.75):
+                     prebuffer_s: float = 0.75, lang: str = "en",
+                     tune: dict | None = None):
         """Stream-synthesize and play with the head-start buffer (audio
         law #2). stop() reacts ~50ms. The sample rate comes from
         whichever engine actually answered."""
         from backtalk import signals
-        gen = synth_stream(sentence)
+        gen = synth_stream(sentence, lang=lang or "en", tune=tune)
         head: list = []
         banked = 0
         rate = None

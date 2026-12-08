@@ -257,6 +257,37 @@ def check_microphone() -> bool:
         return False
 
 
+def _mode() -> str:
+    m = str(CFG.get("voice_language") or "en")
+    return m if m in ("no", "auto") else "en"
+
+
+def _model_name() -> str:
+    """An .en model cannot hear Norwegian, so the Norwegian and auto modes
+    load the multilingual model instead."""
+    if _mode() != "en":
+        return str(CFG.get("stt_model_multilingual") or "small")
+    return CFG["stt_model"]
+
+
+# The language of the last thing heard, for voice_language "auto". The reply
+# is spoken (and the agent told to answer) in this language.
+last_lang = "no" if _mode() == "no" else "en"
+_NORDIC = ("no", "nn", "da", "sv")
+# Under this length, or this sure, a guess is noise ("Ja." scored as Korean
+# in the tests): keep the language of the conversation instead.
+_STICKY_S = 1.2
+_STICKY_P = 0.5
+
+
+def _pick_lang(probs, seconds: float) -> str:
+    pn = sum(p for lang, p in probs if lang in _NORDIC)
+    pe = sum(p for lang, p in probs if lang == "en")
+    if seconds < _STICKY_S or max(pn, pe) < _STICKY_P:
+        return last_lang
+    return "no" if pn > pe else "en"
+
+
 def _probe(model):
     """Run a tenth of a second of silence through the real path.
 
@@ -275,12 +306,13 @@ def warm():
     utterance doesn't pay the load."""
     global _model, _backend
     check_microphone()
+    name = _model_name()
     with _model_lock:
         if _model is None:
             if _apple_gpu_available():
                 import mlx_whisper
-                repo = _mlx_repo(CFG["stt_model"])
-                log(f"[ears] loading {CFG['stt_model']} on the Apple GPU...")
+                repo = _mlx_repo(name)
+                log(f"[ears] loading {name} on the Apple GPU...")
                 # This API has no separate load call: the first transcribe
                 # pulls and caches the weights. Warm on a beat of silence so
                 # the first real utterance does not pay for it.
@@ -291,9 +323,9 @@ def warm():
             else:
                 from faster_whisper import WhisperModel
                 want = CFG["stt_device"]
-                log(f"[ears] loading {CFG['stt_model']} "
+                log(f"[ears] loading {name} "
                     f"({want}/{CFG['stt_compute']})...")
-                _model = WhisperModel(CFG["stt_model"], device=want,
+                _model = WhisperModel(name, device=want,
                                       compute_type=CFG["stt_compute"])
                 # PROVE the device before the greeting, not at the first
                 # spoken sentence. WhisperModel CONSTRUCTS perfectly well
@@ -315,7 +347,7 @@ def warm():
                     log("[ears] falling back to the CPU. Set "
                         "\"stt_device\": \"cpu\" in backtalk.json to skip "
                         "this check in future.")
-                    _model = WhisperModel(CFG["stt_model"], device="cpu",
+                    _model = WhisperModel(name, device="cpu",
                                           compute_type=CFG["stt_compute"])
                     _probe(_model)
                 _backend = "faster-whisper"
@@ -326,10 +358,29 @@ def warm():
 def transcribe(pcm: np.ndarray) -> str:
     """int16 mono 16kHz -> text. Bracketed non-speech markers that
     whisper emits ([BLANK_AUDIO], [SIGHS], (coughs)...) are stripped;
-    if nothing remains, it was silence."""
+    if nothing remains, it was silence.
+
+    voice_language "no" transcribes as Norwegian. "auto" first asks the
+    model which language it hears (~0.6s on CPU small, ~0.05s on a GPU),
+    stores the verdict in last_lang, then transcribes in that language."""
+    global last_lang
     model = warm()
     audio = pcm.astype(np.float32) / 32768.0
-    lang = "en" if CFG["stt_model"].endswith(".en") else None
+    mode = _mode()
+    if mode == "no":
+        lang = "no"
+    elif mode == "auto":
+        lang = None
+        if _backend != "mlx":
+            try:
+                _, _, probs = model.detect_language(audio)
+                last_lang = _pick_lang(probs, len(audio) / RATE)
+            except Exception as e:
+                log(f"[ears] language detection failed ({e}); "
+                    f"keeping {last_lang}")
+            lang = last_lang
+    else:
+        lang = "en" if _model_name().endswith(".en") else None
     if _backend == "mlx":
         import mlx_whisper
         text = mlx_whisper.transcribe(audio, path_or_hf_repo=model,
@@ -338,7 +389,21 @@ def transcribe(pcm: np.ndarray) -> str:
     else:
         segments, _ = model.transcribe(audio, temperature=0.0, language=lang)
         text = "".join(s.text for s in segments).strip()
-    return _NONSPEECH.sub("", text).strip()
+    text = _NONSPEECH.sub("", text).strip()
+    if mode == "auto" and text:
+        _heard[text] = last_lang
+        while len(_heard) > 20:
+            _heard.pop(next(iter(_heard)))
+    return text
+
+
+# text -> the language it was heard in, so a turn that reaches main as plain
+# text (the phone's voice path goes through the typed queue) keeps it.
+_heard: dict = {}
+
+
+def heard_lang(text: str) -> str | None:
+    return _heard.get(text.strip())
 
 
 class Ears:

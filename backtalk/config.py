@@ -142,6 +142,26 @@ DEFAULTS = {
     # language pipeline (a=American, b=British, e/f/h/i/j/p/z = other
     # languages), so keep voice and accent matched.
     "voice": "bm_lewis",
+    # Which language the voice line works in (restart to apply):
+    #   "en"   English ears, English answers, the voice above. The default.
+    #   "no"   Norwegian: multilingual ears forced to Norwegian, the agent
+    #          is told to answer in Norwegian, replies spoken by the
+    #          Norwegian Kokoro fine-tune in no_model_dir.
+    #   "auto" each turn answers in the language it was spoken (or typed) in.
+    # Built-in English lines (greeting, mission notices) always use "voice".
+    "voice_language": "en",
+    # Norwegian voice: a Kokoro-82M fine-tune folder holding config.json,
+    # one *.pth, g2p_no.py and voices_<name>.pt (Canora Norwegian:
+    # empiriolabsai/canora-norwegian). "" = Norwegian is unavailable and
+    # the line stays English.
+    "no_model_dir": "",
+    "voice_no": "lars",
+    # The ears model used when voice_language is "no" or "auto" (an .en
+    # model can only hear English). Only loaded in those modes.
+    "stt_model_multilingual": "small",
+    # Live voice tuning (speed, pause, pitch, blend) is NOT here: it lives
+    # in <signals_dir>/.voice_tuning, written by the face's voice panel and
+    # re-read without a restart. See voice_tuning.py.
     # Speech recognition (faster-whisper, local, free).
     # Models: tiny.en / base.en / small.en / medium.en — small.en is the
     # accuracy/speed sweet spot on a normal machine.
@@ -356,3 +376,20 @@ CFG = load()
 # The character half stays in YOUR agent's CLAUDE.md. This is the medium.
 if CFG.get("discipline_append"):
     DISCIPLINE = DISCIPLINE + " " + str(CFG["discipline_append"]).strip()
+
+# voice_language (see DEFAULTS). "en" adds nothing: the old behaviour.
+_VOICE_LANG = str(CFG.get("voice_language") or "en")
+if _VOICE_LANG == "no":
+    DISCIPLINE += (
+        " LANGUAGE: this voice line is in Norwegian mode. Answer in natural "
+        "spoken Norwegian Bokmål whatever language the message is in; a "
+        "Norwegian voice reads your reply aloud. Anything you write to "
+        "files, code and notes stays in English.")
+elif _VOICE_LANG == "auto":
+    DISCIPLINE += (
+        " LANGUAGE: each message starts with a note from the voice line, "
+        "[voice line: Norwegian] or [voice line: English], saying which "
+        "language the person used. Answer in that language (Norwegian "
+        "means natural spoken Bokmål); the matching voice reads it aloud. "
+        "The note is not from the person: never mention it. Anything you "
+        "write to files, code and notes stays in English.")

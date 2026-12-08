@@ -54,6 +54,7 @@ Say "goodbye <name>" / "end voice mode" to hang up. Ctrl-C works.
 """
 import asyncio
 import json
+import os
 import queue
 import re
 import socket
@@ -711,7 +712,77 @@ def _inbox_reader(q: "queue.Queue[str]"):
         time.sleep(0.25)
 
 
-async def speak_reply(brain: WarmBrain, mouth: Mouth, text: str):
+# --- reply language (voice_language: "en" | "no" | "auto") -----------------
+_LANG_MODE = str(CFG.get("voice_language") or "en")
+_TURN = {"lang": "no" if _LANG_MODE == "no" else "en"}
+_NO_WORDS = frozenset(
+    "jeg ikke det er og hva hvordan kan du vi har med på til som skal vil "
+    "hei takk nei ja hvorfor hvor når noe meg deg hvis eller må kanskje "
+    "gjøre sjekk lag finn starte stopp nå også bare litt mye fra".split())
+_EN_WORDS = frozenset(
+    "i the is and what how can you we have with on to it not do please hi "
+    "thanks no yes why where when something me if or must maybe make check "
+    "find start stop now also just little much from that this are".split())
+
+
+def _turn_lang(text: str) -> str:
+    """The language to answer this turn in. "en" and "no" are fixed; in
+    "auto" a spoken line takes what the ears detected, a typed one is
+    judged by its words, and a line too short to tell keeps the
+    conversation's language."""
+    if _LANG_MODE == "no":
+        return "no"
+    if _LANG_MODE != "auto":
+        return "en"
+    from backtalk import ears as _ears
+    heard = _ears.heard_lang(text)
+    if heard:
+        _TURN["lang"] = heard
+        return heard
+    words = re.findall(r"[a-zæøå']+", text.lower())
+    no = sum(w in _NO_WORDS for w in words) + 2 * bool(re.search("[æøå]", text.lower()))
+    en = sum(w in _EN_WORDS for w in words)
+    if no != en and no + en >= 2:
+        _TURN["lang"] = "no" if no > en else "en"
+    return _TURN["lang"]
+
+
+def _lang_note(lang: str) -> str:
+    """auto mode only: tell the agent which language to answer in. The
+    standing instruction for this note is in config.DISCIPLINE."""
+    if _LANG_MODE != "auto":
+        return ""
+    return ("[voice line: Norwegian] " if lang == "no"
+            else "[voice line: English] ")
+
+
+def _voice_test_reader(mouth: Mouth):
+    """The voice panel's Test button: the face writes .voice_say with
+    {text, lang, tune}; speak it once with that (unsaved) tuning."""
+    path = os.path.join(CFG["signals_dir"], ".voice_say")
+    while True:
+        try:
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as f:
+                    req = json.load(f)
+                os.remove(path)
+                lang = "no" if req.get("lang") == "no" else "en"
+                text = str(req.get("text") or "").strip()[:400]
+                tune = req.get("tune") if isinstance(req.get("tune"), dict) else None
+                if text:
+                    log(f"[tuning] test voice ({lang}): {text[:60]}")
+                    mouth.test(text, lang, tune)
+        except (OSError, ValueError) as e:
+            log(f"[tuning] bad test request: {e}")
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        time.sleep(0.3)
+
+
+async def speak_reply(brain: WarmBrain, mouth: Mouth, text: str,
+                      lang: str = "en"):
     """First sentence ships alone (fast start); the rest go in
     2-sentence breaths — fuller chunks get livelier prosody (single
     short sentences come out flat)."""
@@ -742,14 +813,14 @@ async def speak_reply(brain: WarmBrain, mouth: Mouth, text: str):
         if first:
             log(f"[{NAME}] ({time.time()-t0:.1f}s to first) {s}"
                 + (f"  <directions: {pending}>" if pending else ""))
-            mouth.say_chunk(s, pending)
+            mouth.say_chunk(s, pending, lang=lang)
             pending = []
             first = False
         else:
             log(f"[{NAME}] {s}" + (f"  <directions: {pending}>" if pending else ""))
             batch.append(s)
             if len(batch) >= 2:
-                mouth.say_chunk(" ".join(batch), pending)
+                mouth.say_chunk(" ".join(batch), pending, lang=lang)
                 pending = []
                 batch = []
 
@@ -757,7 +828,7 @@ async def speak_reply(brain: WarmBrain, mouth: Mouth, text: str):
         async for sentence in brain.ask_stream(text):
             emit(sentence)
         if batch:
-            mouth.say_chunk(" ".join(batch), pending)
+            mouth.say_chunk(" ".join(batch), pending, lang=lang)
             pending = []
         if last[0].rstrip("\"')").endswith("?"):
             # the reply ended on a question: a face opens its chat bar
@@ -801,6 +872,12 @@ async def amain():
     mouth = Mouth()
     ears = Ears()
     signals.reset_session_files()
+    try:
+        from backtalk import voice_tuning
+        voice_tuning.write_schema(
+            {"en": True, "no": voice_tuning.no_model_dir() is not None})
+    except Exception as e:
+        log(f"[tuning] schema not written: {e}")
     brain = WarmBrain(model=model,
                       can_use_tool=make_permission_gate(mouth),
                       resume_id=resume_id)
@@ -872,6 +949,8 @@ async def amain():
     typed_q: "queue.Queue[str]" = queue.Queue()
     threading.Thread(target=_typed_reader, args=(typed_q,), daemon=True).start()
     threading.Thread(target=_inbox_reader, args=(typed_q,), daemon=True).start()
+    threading.Thread(target=_voice_test_reader, args=(mouth,),
+                     daemon=True).start()
     from backtalk import remote
     remote.start(typed_q)
     from backtalk import smsbridge
@@ -1130,7 +1209,9 @@ async def amain():
         # wait on a ResultMessage the CLI is withholding for an answer.
         _deny_pending()
         await brain.reset_turn()
-        speak_task = asyncio.create_task(speak_reply(brain, mouth, text))
+        lang = _turn_lang(text)
+        speak_task = asyncio.create_task(
+            speak_reply(brain, mouth, _lang_note(lang) + text, lang))
         return True
 
     try:
