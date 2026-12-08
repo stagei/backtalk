@@ -270,7 +270,16 @@ def _reg_edit(fn):
         tmp = REG + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(reg, f, indent=2)
-        os.replace(tmp, REG)
+        # Windows refuses the replace while a reader holds registry.json
+        # open (WinError 5); retry briefly instead of failing the watcher
+        for attempt in range(10):
+            try:
+                os.replace(tmp, REG)
+                break
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
         return reg["missions"]
     finally:
         try:
