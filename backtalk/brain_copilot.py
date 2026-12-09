@@ -25,10 +25,11 @@ from types import SimpleNamespace
 from copilot import CopilotClient
 from copilot._generated.rpc import (PermissionDecisionApproveOnce,
                                     PermissionDecisionReject)
-from copilot.session_events import (AssistantMessageData,
+from copilot.session_events import (AssistantIdleData, AssistantMessageData,
                                     AssistantMessageDeltaData,
                                     AssistantUsageData, SessionErrorData,
-                                    SessionIdleData, SessionUsageInfoData)
+                                    SessionIdleData, SessionUsageInfoData,
+                                    UserMessageData)
 
 from backtalk.config import CFG, DISCIPLINE, NO_WINDOW
 from backtalk.vlog import log
@@ -101,7 +102,13 @@ class CopilotBrain:
         self._idle = asyncio.Event()
         self._idle.set()
         self._dirty = False
+        self._live = False       # the turn's own message reached the main agent
+        self._aborting = False
         self._ctx_tokens = None
+        self._warming = False
+        # Main-agent text outside any voice turn: the report it gives on its
+        # own when a background sub-agent finishes. main.py speaks it.
+        self.on_aside = None
 
     # ---- plumbing ------------------------------------------------------
 
@@ -117,13 +124,38 @@ class CopilotBrain:
             s["out_tokens"] += int(d.output_tokens or 0)
             s["in_tokens"] += (int(d.input_tokens or 0)
                                + int(d.cache_read_tokens or 0))
-        if isinstance(d, SessionIdleData):
-            self._loop.call_soon_threadsafe(self._idle.set)
+        if isinstance(d, (UserMessageData, AssistantMessageDeltaData,
+                          AssistantMessageData, AssistantIdleData,
+                          SessionIdleData, SessionErrorData)):
+            self._loop.call_soon_threadsafe(self._route, d)
+
+    def _route(self, d):
+        """On the event loop, in event order. A voice turn hears the main
+        agent only from its own user message until the main agent goes
+        idle. AssistantIdle, not SessionIdle: the session stays busy while
+        background sub-agents run, and a turn that waited for it hung until
+        the next key press aborted them all."""
         q = self._q
-        if q is not None and isinstance(
-                d, (AssistantMessageDeltaData, AssistantMessageData,
-                    SessionIdleData, SessionErrorData)):
-            self._loop.call_soon_threadsafe(q.put_nowait, d)
+        if isinstance(d, UserMessageData):
+            if q is not None:
+                self._live = True
+            return
+        if isinstance(d, (AssistantIdleData, SessionIdleData)):
+            if q is not None and self._live:
+                self._live = False
+                q.put_nowait(d)
+                self._idle.set()
+            elif q is None or self._aborting:
+                self._idle.set()
+            return
+        if q is not None and self._live:
+            q.put_nowait(d)
+        elif isinstance(d, AssistantMessageData) and self.on_aside \
+                and not self._warming and (d.content or "").strip():
+            try:
+                self.on_aside(d.content.strip())
+            except Exception as e:
+                log(f"[brain] aside failed: {e!r}")
 
     async def _on_permission(self, req, invocation):
         if self._can_use_tool is None:
@@ -254,18 +286,24 @@ class CopilotBrain:
         return f"error: unsupported command {cmd}"
 
     async def interrupt(self):
-        if self._session:
-            try:
-                await self._session.abort()
-            except Exception:
-                pass
+        """Stop a voice turn that is still running. Never once the reply is
+        complete: abort() cancels the whole session, background sub-agents
+        included."""
+        if not self._session or not self._dirty:
+            return
+        self._aborting = True
+        try:
+            await self._session.abort()
+        except Exception:
+            pass
 
     async def reset_turn(self, timeout: float = 8.0):
         """Make sure an interrupted turn is fully over before the next
         one goes out, so its leftovers can never answer the new question."""
         if not self._session or not self._dirty:
             return
-        await self.interrupt()
+        if not self._aborting:
+            await self.interrupt()
         try:
             await asyncio.wait_for(self._idle.wait(), timeout)
             log("[brain] interrupted turn settled")
@@ -277,6 +315,8 @@ class CopilotBrain:
             self._idle.set()
         self._q = None
         self._dirty = False
+        self._live = False
+        self._aborting = False
 
     async def stop(self):
         await self._close_session()
@@ -291,6 +331,8 @@ class CopilotBrain:
         """Yield complete sentences as they stream out of the model."""
         q: asyncio.Queue = asyncio.Queue()
         self._q = q
+        self._live = False
+        self._aborting = False
         self._dirty = True
         self._idle.clear()
         await self._session.send(utterance)
@@ -319,7 +361,7 @@ class CopilotBrain:
                 elif isinstance(d, SessionErrorData):
                     log(f"[brain] copilot error: {d.error_type}: "
                         f"{d.message[:200]}")
-                elif isinstance(d, SessionIdleData):
+                elif isinstance(d, (AssistantIdleData, SessionIdleData)):
                     self._dirty = False
                     if not d.aborted:
                         self.session["turns"] += 1

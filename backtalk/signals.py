@@ -255,23 +255,56 @@ _feed_seq = 0
 _feed_session = f"{time.time():.3f}"
 
 
-def _write_atomic(path: str, payload: str):
-    """Temp file + replace, so a reader never sees half a file. On
-    Windows the replace fails while a reader holds the target open; one
-    short retry, then give up (the next write carries everything)."""
-    tmp = path + ".tmp"
+_held: dict[str, str] = {}       # path -> newest payload a reader blocked
+_held_lock = threading.Lock()    # guards _held and every replace
+
+
+def _replace(path: str, payload: str, tries: int) -> bool:
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(payload)
-    for attempt in range(3):
+    for attempt in range(tries):
         try:
             os.replace(tmp, path)
-            return
+            return True
         except PermissionError:
-            time.sleep(0.02 * (attempt + 1))
+            if attempt + 1 < tries:
+                time.sleep(0.02 * (attempt + 1))
     try:
         os.remove(tmp)
     except OSError:
         pass
+    return False
+
+
+def _write_atomic(path: str, payload: str):
+    """Temp file + replace, so a reader never sees half a file. On
+    Windows the replace fails while a reader holds the target open. A
+    short retry here (the voice loop is waiting); after that a background
+    thread lands the newest payload once the reader lets go, so a line is
+    never dropped for good."""
+    with _held_lock:
+        if _replace(path, payload, 6):
+            _held.pop(path, None)
+            return
+        start = path not in _held
+        _held[path] = payload
+    if start:
+        threading.Thread(target=_retry_held, args=(path,), daemon=True).start()
+
+
+def _retry_held(path: str):
+    for _ in range(150):
+        time.sleep(0.1)
+        with _held_lock:
+            payload = _held.get(path)
+            if payload is None:
+                return
+            if _replace(path, payload, 1):
+                _held.pop(path, None)
+                return
+    with _held_lock:
+        _held.pop(path, None)
 
 
 def feed(kind: str, text: str):

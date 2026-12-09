@@ -132,7 +132,7 @@ def _write_state(mid, m):
     (queued, cancelled, recovered)."""
     os.makedirs(mdir(mid), exist_ok=True)
     path = os.path.join(mdir(mid), "mission.json")
-    tmp = path + ".q.tmp"
+    tmp = f"{path}.{os.getpid()}.q.tmp"
     data = json.dumps(m)
     for attempt in range(8):
         try:
@@ -251,12 +251,15 @@ def _reg_edit(fn):
             os.close(os.open(_REG_LOCK, os.O_CREAT | os.O_EXCL))
             break
         except FileExistsError:
-            if time.time() - t0 > 3:   # a crashed holder left it behind
-                try:
+            # Only a lock nobody has held for 10 s was left by a crashed
+            # holder. A live holder can need several seconds (the replace
+            # below retries while a reader has the file open).
+            try:
+                if time.time() - os.path.getmtime(_REG_LOCK) > 10:
                     os.remove(_REG_LOCK)
-                except OSError:
-                    pass
-                t0 = time.time()
+                    continue
+            except OSError:
+                pass
             time.sleep(0.05)
     try:
         try:
@@ -267,19 +270,25 @@ def _reg_edit(fn):
         except (OSError, ValueError, AttributeError):
             reg = _seed()
         fn(reg)
-        tmp = REG + ".tmp"
+        tmp = f"{REG}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(reg, f, indent=2)
         # Windows refuses the replace while a reader holds registry.json
-        # open (WinError 5); retry briefly instead of failing the watcher
-        for attempt in range(10):
+        # open (WinError 5). Readers come and go fast, so retry often for up
+        # to 5 s (well under the 10 s after which the lock counts as dead).
+        give_up = time.time() + 5
+        while True:
             try:
                 os.replace(tmp, REG)
                 break
             except PermissionError:
-                if attempt == 9:
+                if time.time() > give_up:
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
                     raise
-                time.sleep(0.05 * (attempt + 1))
+                time.sleep(0.02)
         return reg["missions"]
     finally:
         try:
@@ -414,7 +423,6 @@ def _spawn(mid):
 @contextlib.contextmanager
 def _qlock(wait_s=15):
     os.makedirs(DIR, exist_ok=True)
-    t0 = time.time()
     while True:
         try:
             os.close(os.open(_Q_LOCK, os.O_CREAT | os.O_EXCL))
@@ -452,12 +460,22 @@ def restart_pending():
 
 def _fire_restart():
     pend = restart_pending() or {}
-    # claim it atomically: Restart-Jarvis's fallback waiter races for the same file
+    # Claim it atomically: Restart-Jarvis's fallback waiter races for the
+    # same file. No claim, no fire; the next pump tries again.
+    for attempt in range(10):
+        try:
+            os.replace(RESTART, RESTART + ".firing")
+            break
+        except FileNotFoundError:
+            return
+        except OSError:
+            if attempt == 9:
+                _qlog("restart: pending restart is held open, retrying "
+                      "on the next pump")
+                return
+            time.sleep(0.1)
     try:
-        os.replace(RESTART, RESTART + ".firing")
         os.remove(RESTART + ".firing")
-    except FileNotFoundError:
-        return
     except OSError:
         pass
     args = [str(a) for a in (pend.get("args") or [])

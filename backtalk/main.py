@@ -980,9 +980,13 @@ async def amain():
         await asyncio.wait_for(brain.start(), 120)
 
         async def _warmup():
-            async for _ in brain.ask_stream(
-                    "Warmup ping - reply with the single word: ready"):
-                pass
+            brain._warming = True
+            try:
+                async for _ in brain.ask_stream(
+                        "Warmup ping - reply with the single word: ready"):
+                    pass
+            finally:
+                brain._warming = False
         await asyncio.wait_for(_warmup(), 180)
     except (Exception, asyncio.TimeoutError) as e:
         kind = ("timed out" if isinstance(e, asyncio.TimeoutError)
@@ -1011,6 +1015,19 @@ async def amain():
         log(f"[backtalk] ignoring unknown effort {boot_effort!r} in config")
 
     speak_task: asyncio.Task | None = None
+
+    def on_aside(text):
+        # A background sub-agent finished and the main agent reported on
+        # its own. Spoken when the line is free, otherwise shown only.
+        s = " ".join(_DIRECTION_TAG.sub(" ", text).replace("`", "").split())
+        if not s:
+            return
+        log(f"[{NAME}] (background) {s}")
+        if mouth.speaking or (speak_task and not speak_task.done()):
+            signals.feed("agent", s)
+        else:
+            mouth.say(s)
+    brain.on_aside = on_aside
     typed_q: "queue.Queue[str]" = queue.Queue()
     threading.Thread(target=_typed_reader, args=(typed_q,), daemon=True).start()
     threading.Thread(target=_inbox_reader, args=(typed_q,), daemon=True).start()
