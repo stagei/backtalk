@@ -423,6 +423,7 @@ def _spawn(mid):
 @contextlib.contextmanager
 def _qlock(wait_s=15):
     os.makedirs(DIR, exist_ok=True)
+    t0 = time.time()
     while True:
         try:
             os.close(os.open(_Q_LOCK, os.O_CREAT | os.O_EXCL))
