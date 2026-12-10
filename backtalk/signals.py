@@ -25,9 +25,12 @@ is the whole integration surface:
   .voice_loading_pid  exists while the thinking sound is playing
   .voice_rate_limits  JSON {window: {utilization, resets_at}} — only
                       written when show_usage is on
-  .voice_feed         JSON {session, items: [{id, ts, kind, text}]}, the
-                      last FEED_MAX conversation lines (kind: you | agent
-                      | ask | perm | sys) so a face can show the chat
+  .voice_feed         JSON {session, items: [{id, ts, kind, text, key}]},
+                      the last FEED_MAX conversation lines (kind: you |
+                      agent | ask | perm | sys) so a face can show the
+                      chat. Seeded at startup from the conversation log
+                      (jlog), so history survives restarts; `key` is the
+                      line's black-box log key.
   .voice_ask          JSON {ts, kind, text}, exists ONLY while the agent
                       is waiting on the person (kind: permission |
                       question); a face opens its chat bar on it
@@ -57,6 +60,7 @@ import time
 
 import numpy as np
 
+from backtalk import jlog
 from backtalk.config import CFG, NO_WINDOW
 
 _DIR = CFG["signals_dir"]
@@ -307,24 +311,65 @@ def _retry_held(path: str):
         _held.pop(path, None)
 
 
-def feed(kind: str, text: str):
+def feed(kind: str, text: str, channel: str | None = None, **meta):
     """One conversation line for a face's chat bar. The whole capped
     list is rewritten each time, so a dropped write self-heals on the
-    next one. Never raises."""
+    next one. The full text goes to the black-box conversation log
+    (jlog) FIRST, under the item's key, so nothing a chat panel shows
+    can exist without a log entry. Never raises."""
     global _feed_seq
-    text = " ".join(str(text).split())
+    full = str(text)
+    text = " ".join(full.split())
     if not text:
         return
     try:
         with _feed_lock:
             _feed_seq += 1
+            key = f"feed:{_feed_session}:{_feed_seq}"
+            jlog.conv("in" if kind == "you" else "out",
+                      channel or ("unknown" if kind == "you" else "jarvis"),
+                      full, kind=kind, stage="display", key=key, **meta)
             _feed_items.append({"id": _feed_seq, "ts": time.time(),
-                                "kind": kind, "text": text[:4000]})
+                                "kind": kind, "text": text[:4000],
+                                "key": key})
             del _feed_items[:-FEED_MAX]
             _write_atomic(_FEED_FILE, json.dumps(
                 {"session": _feed_session, "items": _feed_items}))
     except Exception:
         pass
+
+
+def seed_feed(n: int = 120):
+    """Startup: refill the feed with the last n displayed lines from the
+    conversation log, so a chat panel keeps its history across voice-line
+    restarts (the feed used to live only in memory and started empty).
+    Seeded items keep their original key and are not logged again."""
+    global _feed_seq
+    try:
+        recs = [r for r in jlog.read("conversation", days=7)
+                if r.get("stage") == "display"
+                and str(r.get("key") or "").startswith("feed:")]
+        seen, items = set(), []
+        for r in recs[-n:]:
+            if r["key"] in seen:
+                continue
+            seen.add(r["key"])
+            t = " ".join(str(r.get("text") or "").split())
+            if t:
+                items.append((r.get("epoch") or 0, r.get("kind") or "sys",
+                              t[:4000], r["key"]))
+        with _feed_lock:
+            if _feed_items:
+                return 0
+            for ts, kind, t, key in items:
+                _feed_seq += 1
+                _feed_items.append({"id": _feed_seq, "ts": ts, "kind": kind,
+                                    "text": t, "key": key, "hist": True})
+            _write_atomic(_FEED_FILE, json.dumps(
+                {"session": _feed_session, "items": _feed_items}))
+        return len(items)
+    except Exception:
+        return 0
 
 
 def set_ask(kind: str, text: str):
@@ -354,9 +399,14 @@ def clear_ask(kind: str | None = None):
 
 
 def take_inbox() -> list[str]:
-    """Lines a face's chat bar sent, oldest first, consumed exactly once.
-    The inbox is renamed away before reading, so a line the face appends
-    mid-read lands in a fresh inbox instead of being lost."""
+    """Lines a face's chat bar sent, oldest first, consumed exactly once."""
+    return [it["text"] for it in take_inbox_items()]
+
+
+def take_inbox_items() -> list[dict]:
+    """take_inbox with each line's message id: [{text, mid}]. The inbox
+    is renamed away before reading, so a line the face appends mid-read
+    lands in a fresh inbox instead of being lost."""
     taking = _INBOX_FILE + ".taking"
     try:
         os.replace(_INBOX_FILE, taking)
@@ -367,11 +417,12 @@ def take_inbox() -> list[str]:
         with open(taking, encoding="utf-8") as f:
             for raw in f:
                 try:
-                    text = str(json.loads(raw).get("text") or "").strip()
+                    obj = json.loads(raw)
+                    text = str(obj.get("text") or "").strip()
                 except (ValueError, AttributeError):
                     continue
                 if text:
-                    out.append(text)
+                    out.append({"text": text, "mid": obj.get("mid")})
     except OSError:
         pass
     try:
@@ -383,7 +434,16 @@ def take_inbox() -> list[str]:
 
 def reset_session_files():
     """A fresh voice line starts with no stale ask and no stale inbox
-    (a line typed while backtalk was down is NOT replayed later)."""
+    (a line typed while backtalk was down is NOT replayed later; it is
+    already in the conversation log from the moment it was submitted,
+    and the drop is recorded as an event)."""
+    try:
+        with open(_INBOX_FILE, encoding="utf-8") as f:
+            stale = [json.loads(r).get("mid") for r in f if r.strip()]
+        jlog.event("inbox_dropped", count=len(stale), mids=stale,
+                   note="typed while the voice line was down; not replayed")
+    except Exception:
+        pass
     for p in (_ASK_FILE, _INBOX_FILE):
         try:
             os.remove(p)

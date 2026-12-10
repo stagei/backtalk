@@ -29,8 +29,10 @@ from copilot.session_events import (AssistantIdleData, AssistantMessageData,
                                     AssistantMessageDeltaData,
                                     AssistantUsageData, SessionErrorData,
                                     SessionIdleData, SessionUsageInfoData,
-                                    UserMessageData)
+                                    ToolExecutionCompleteData,
+                                    ToolExecutionStartData, UserMessageData)
 
+from backtalk import jlog
 from backtalk.config import CFG, DISCIPLINE, NO_WINDOW
 from backtalk.vlog import log
 
@@ -112,7 +114,46 @@ class CopilotBrain:
 
     # ---- plumbing ------------------------------------------------------
 
+    def _black_box(self, ev):
+        """Tool calls, errors and every complete reply go to the Jarvis
+        black box (jlog). Never raises."""
+        try:
+            d = ev.data
+            who = getattr(ev, "agent_id", None)
+            agent = str(who)[:24] if who else None
+            if isinstance(d, ToolExecutionStartData):
+                args = d.arguments if isinstance(d.arguments, dict) else {}
+                detail = (args.get("command") or args.get("path")
+                          or args.get("url") or args.get("query")
+                          or args.get("pattern") or args.get("description")
+                          or (str(args)[:1000] if args else ""))
+                jlog.event("tool_start", where="voice_brain",
+                           tool=d.tool_name, title=d.tool_title,
+                           detail=str(detail)[:2000], id=d.tool_call_id,
+                           agent=agent)
+            elif isinstance(d, ToolExecutionCompleteData):
+                err = getattr(d.error, "message", None) or d.error
+                jlog.event("tool_done", where="voice_brain",
+                           id=d.tool_call_id, ok=bool(d.success),
+                           error=str(err)[:500] if err else None,
+                           agent=agent)
+            elif isinstance(d, SessionErrorData):
+                jlog.event("error", where="voice_brain",
+                           error_type=d.error_type,
+                           message=str(d.message)[:2000], agent=agent)
+            elif isinstance(d, AssistantMessageData) and not agent \
+                    and (d.content or "").strip():
+                if self._warming:
+                    jlog.event("brain_warmup", reply=d.content[:200])
+                else:
+                    from backtalk import vtrace
+                    jlog.conv("out", "brain", d.content, kind="reply",
+                              stage="reply", cid=vtrace.current())
+        except Exception:
+            pass
+
     def _on_event(self, ev):
+        self._black_box(ev)
         # Sub-agent chatter is not the voice's reply.
         if getattr(ev, "agent_id", None):
             return
@@ -161,12 +202,16 @@ class CopilotBrain:
         if self._can_use_tool is None:
             return PermissionDecisionApproveOnce()
         tool, tool_input, ctx = _to_gate_call(req)
+        jlog.event("permission_request", tool=tool,
+                   input=str(tool_input)[:1000])
         try:
             res = await self._can_use_tool(tool, tool_input, ctx)
         except Exception as e:
             log(f"[brain] permission gate failed: {e!r}")
             return PermissionDecisionReject(feedback="Permission check "
                                                      "failed.")
+        jlog.event("permission_decision", tool=tool,
+                   behavior=getattr(res, "behavior", None))
         if getattr(res, "behavior", "") == "allow":
             return PermissionDecisionApproveOnce()
         return PermissionDecisionReject(
@@ -197,6 +242,15 @@ class CopilotBrain:
         else:
             self._session = await self._client.create_session(**opts)
         self._unsub = self._session.on(self._on_event)
+        try:
+            sid = self._session.session_id
+            jlog.event("session_started", where="voice_brain",
+                       session_id=sid, resumed=bool(resume),
+                       transcript=os.path.join(
+                           os.path.expanduser("~"), ".copilot",
+                           "session-state", sid, "events.jsonl"))
+        except Exception:
+            pass
 
     async def _close_session(self):
         if self._unsub:
@@ -234,6 +288,8 @@ class CopilotBrain:
             try:
                 await self._open_session(resume)
                 log(f"[brain] resumed copilot session {resume[:8]}")
+                jlog.event("brain_session", action="resumed",
+                           session=resume[:8], model=self._current_model)
                 return
             except Exception as e:
                 log(f"[brain] resume failed ({str(e)[:80]}), "
@@ -241,6 +297,7 @@ class CopilotBrain:
                 await self._close_session()
         await self._open_session()
         log(f"[brain] copilot session up, model={self._current_model}")
+        jlog.event("brain_session", action="new", model=self._current_model)
 
     async def set_permission_mode(self, backtalk_mode: str):
         # Every request already flows through the spoken gate, which
@@ -258,6 +315,7 @@ class CopilotBrain:
         parts = cmd.strip().split(None, 1)
         verb = parts[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
+        jlog.event("brain_command", command=verb, arg=arg[:100])
         try:
             if verb == "/clear":
                 await self._close_session()
@@ -310,6 +368,8 @@ class CopilotBrain:
         except asyncio.TimeoutError:
             log("[brain] turn would not settle, rebuilding the session "
                 "(conversation memory for this session resets)")
+            jlog.event("brain_session", action="rebuilt",
+                       why="turn would not settle")
             await self._close_session()
             await self._open_session()
             self._idle.set()

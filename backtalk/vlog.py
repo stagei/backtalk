@@ -61,7 +61,35 @@ def _init_console():
 _init_console()
 
 
+def _mirror(line: str):
+    """Every non-conversation log line also lands in the Jarvis events
+    log (jlog), so perm asks, console verbs, mode flips, brain and mission
+    trouble are in the black box. Conversation lines ([you], replies,
+    [chat], [remote]) are skipped: the conversation log has them in full."""
+    try:
+        s = str(line).lstrip()
+        tag = s[1:s.index("]")] if s.startswith("[") and "]" in s[:24] else ""
+        if tag.lower() in _CONV_TAGS:
+            return
+        from backtalk import jlog
+        low = s.lower()
+        jlog.event("error" if any(w in low for w in _ERR_WORDS) else "log",
+                   tag=tag or None, line=s)
+    except Exception:
+        pass
+
+
+_CONV_TAGS = {"you", "chat", "remote", "typed"}
+_ERR_WORDS = ("error", "failed", "fail:", "crash", "timed out", "traceback")
+try:
+    from backtalk.config import CFG as _CFG
+    _CONV_TAGS.add(str(_CFG.get("name") or "").lower())
+except Exception:
+    pass
+
+
 def log(line: str):
+    _mirror(line)
     try:
         print(line, flush=True)
     except UnicodeEncodeError:
