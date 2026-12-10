@@ -177,22 +177,92 @@ def warm():
     return _pipe
 
 
+def speakable(text: str) -> str:
+    """Strip markdown the voice would read aloud as weird words. Display
+    text is untouched; only what goes to the TTS passes through here."""
+    t = re.sub(r"```.*?```", " ", text, flags=re.S)
+    t = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", t)
+    t = re.sub(r"(?m)^\s*#{1,6}\s*", "", t)
+    t = re.sub(r"(?m)^\s*(?:[-*+•]|\d+[.)])\s+", "", t)
+    t = re.sub(r"[*_~`#|>]+", " ", t)
+    t = re.sub(r"(?<=\s)-+(?=\s)", " ", t)
+    return re.sub(r"[ \t]+", " ", t).strip()
+
+
 def split_sentences(text: str) -> list[str]:
     parts = [p.strip() for p in _SENTENCE_RE.split(text.strip()) if p.strip()]
     return parts or ([text.strip()] if text.strip() else [])
 
 
-def _stream_kokoro(text: str):
-    """One sentence -> int16 PCM chunks at 24kHz, in-process."""
-    pipe = warm()
+_tuning_cache = {"mtime": None, "en": {}}
+_bad_voices: set = set()
+
+
+def _live_tuning() -> dict:
+    """The "en" section of signals_dir/.voice_tuning (Voice Studio app; same
+    file and keys as the feature/norwegian-voice branch), re-read only when
+    its mtime changes. Missing or broken file -> {} = the config values."""
+    try:
+        p = os.path.join(CFG["signals_dir"], ".voice_tuning")
+        mt = os.stat(p).st_mtime
+        if _tuning_cache["mtime"] != mt:
+            import json
+            try:
+                with open(p, encoding="utf-8") as f:
+                    en = json.load(f).get("en")
+            except Exception:
+                en = None
+            _tuning_cache.update(mtime=mt, en=en if isinstance(en, dict) else {})
+        return _tuning_cache["en"]
+    except Exception:
+        return {}
+
+
+def _kokoro_tuning(pipe):
+    """(voice, speed, pause_s) for the next Kokoro sentence. Every value
+    falls back to the config on its own; a voice for another accent than
+    the loaded pipeline, or one that will not load, is ignored."""
+    voice, pause = CFG["voice"], 0.0
     try:
         speed = float(CFG.get("speed") or 1.0)
     except (TypeError, ValueError):
         speed = 1.0
-    for _, _, audio in pipe(text, voice=CFG["voice"], speed=speed):
-        a = np.asarray(audio, dtype=np.float32)
-        if a.size:
-            yield (np.clip(a, -1.0, 1.0) * 32767).astype(np.int16)
+    t = _live_tuning()
+    try:
+        if "speed" in t:
+            speed = min(1.5, max(0.6, float(t["speed"])))
+        pause = min(1.0, max(0.0, float(t.get("pause_ms") or 0) / 1000))
+    except Exception:
+        pass
+    v = t.get("voice")
+    if isinstance(v, str) and v != voice and v[:1] == pipe.lang_code \
+            and v not in _bad_voices:
+        try:
+            pipe.load_voice(v)
+            voice = v
+        except Exception:
+            _bad_voices.add(v)
+            log(f"[mouth] tuned voice {v!r} would not load, keeping {voice}")
+    return voice, speed, pause
+
+
+def _stream_kokoro(text: str, tuned=None):
+    """One sentence -> int16 PCM chunks at 24kHz, in-process. `tuned` =
+    (voice, speed, pause_s) overrides .voice_tuning (voice_preview)."""
+    pipe = warm()
+    voice, speed, pause = tuned or _kokoro_tuning(pipe)
+    # The sentence pause is zeros through this same generator, so the one
+    # long-lived stream (audio law #1) simply plays silence.
+    gap = np.zeros(int(KOKORO_RATE * pause), dtype=np.int16)
+    for i, part in enumerate(split_sentences(text) if gap.size else [text]):
+        if i:
+            yield gap
+        for _, _, audio in pipe(part, voice=voice, speed=speed):
+            a = np.asarray(audio, dtype=np.float32)
+            if a.size:
+                yield (np.clip(a, -1.0, 1.0) * 32767).astype(np.int16)
+    if gap.size:
+        yield gap
 
 
 def _stream_elevenlabs(text: str, timeout: float):
@@ -366,7 +436,7 @@ class Mouth:
             signals.feed(feed_kind, text)
         if self._silent():
             return
-        for s in split_sentences(text):
+        for s in split_sentences(speakable(text)):
             self._q.put((s, None, self._gen, _vt.current()))
 
     def _silent(self) -> bool:
@@ -388,7 +458,7 @@ class Mouth:
         `directions` are the stage directions this chunk carried. They are
         published on the signal bus when this chunk's audio STARTS, which
         is why they travel with it instead of firing at parse time."""
-        text = text.strip()
+        text = speakable(text)
         if text and not self._silent():
             self._q.put((text, directions or None, self._gen,
                          cid or _vt.current()))
