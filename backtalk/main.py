@@ -459,6 +459,65 @@ def _mission_status_line(mission):
     return line
 
 
+async def mission_command(mcmd, mouth):
+    """One spoken mission command (mission_match). All mission file work
+    runs in a thread: the registry lock can be held for seconds."""
+    from backtalk import mission
+    kind, arg = mcmd
+    run = asyncio.to_thread
+    if kind == "start":
+        mid, why = await run(mission.launch, arg)
+        if mid and why == "queued":
+            queued = await run(mission.queue_list)
+            pos = next((i for i, m in enumerate(queued, 1)
+                        if m["id"] == mid), 1)
+            mouth.say(
+                f"Queued, number {pos} in line. "
+                + ("A restart is pending; it starts after that."
+                   if await run(mission.restart_pending) else
+                   "Another mission is working on Jarvis itself; "
+                   "this one starts by itself when it finishes."))
+        elif mid:
+            n = len(await run(mission.running_list))
+            mouth.say(f"Mission launched. {n} running now. Watch "
+                      "the icons top left, sir.")
+        else:
+            mouth.say("That mission could not start, sir.")
+    elif kind == "stop":
+        q = len(await run(mission.queue_list))
+        n = await run(mission.stop)
+        mouth.say(f"Stopping {n - q} mission{'s' if n - q != 1 else ''}"
+                  + (f" and clearing {q} queued." if q else ".")
+                  if n else "Nothing is running.")
+    elif kind == "clearqueue":
+        q = await run(mission.queue_list)
+        for m in q:
+            await run(mission.cancel, m["id"])
+        mouth.say(f"Cleared {len(q)} queued mission"
+                  f"{'s' if len(q) != 1 else ''}." if q
+                  else "The queue is empty, sir.")
+    elif kind == "tell":
+        live = await run(mission.running_list)
+        if live and await run(mission.tell, live[-1]["id"], arg):
+            mouth.say(f"Passed to {live[-1].get('title', 'the mission')}.")
+        else:
+            mouth.say("No mission is running to tell, sir.")
+    elif kind == "tellnum":
+        num, msg = arg
+        mid, st = await run(mission.num_to_id, num)
+        if not mid:
+            mouth.say(f"There is no mission {num}, sir.")
+        elif st != "running":
+            mouth.say(f"Mission {num} is {st}, sir. Nobody to tell.")
+        elif await run(mission.tell, mid,
+                       f"New instruction from {CFG['owner_name']}: {msg}"):
+            mouth.say(f"Passed to mission {num}.")
+        else:
+            mouth.say(f"Mission {num} did not take it, sir.")
+    elif kind == "status":
+        mouth.say(await run(_mission_status_line, mission))
+
+
 async def mission_watch(mouth, signals):
     """Every 30 s: recover dead runs (first pass, after a restart), pump the
     queue, and announce transitions: a queued mission that started, and
@@ -474,7 +533,9 @@ async def mission_watch(mouth, signals):
                 for m in await asyncio.to_thread(mission.recover):
                     log(f"[mission] recovered dead run: {m.get('title')}")
             started = await asyncio.to_thread(mission.pump)
-            reg = mission.registry()
+            # every mission call is file work (registry lock, a read of each
+            # mission folder): never on the event loop the voice runs on
+            reg = await asyncio.to_thread(mission.registry)
             if first:
                 for e in reg:
                     log(f"[mission] #{e['num']} {e['status']}: {e['title']}")
@@ -487,7 +548,7 @@ async def mission_watch(mouth, signals):
                     signals.feed("sys", "Queued missions: " + ", ".join(
                         f"{e['num']} {e['title']}" for e in q))
             says = []
-            for m in mission.all_missions(3600):
+            for m in await asyncio.to_thread(mission.all_missions, 3600):
                 prev = seen.get(m["id"])
                 cur = m["status"]
                 seen[m["id"]] = cur
@@ -511,7 +572,7 @@ async def mission_watch(mouth, signals):
                         }.get(cur, cur)
                 signals.feed("sys", f"Mission {title}: {word}.")
                 says.append(f"Mission {title} {word}.")
-            pend = mission.restart_pending()
+            pend = await asyncio.to_thread(mission.restart_pending)
             stamp = pend and pend.get("requested")
             if stamp != last_restart:
                 if pend:
@@ -958,7 +1019,7 @@ async def amain():
     brief = ""
     try:
         from backtalk import mission as _mission
-        brief = _mission.resume_brief()
+        brief = await asyncio.to_thread(_mission.resume_brief)
     except Exception as e:
         log(f"[mission] registry read failed: {e}")
     if brief:
@@ -1261,58 +1322,7 @@ async def amain():
             return True
         mcmd = mission_match(text)
         if mcmd:
-            from backtalk import mission
-            kind, arg = mcmd
-            if kind == "start":
-                mid, why = await asyncio.to_thread(mission.launch, arg)
-                if mid and why == "queued":
-                    pos = next((i for i, m in enumerate(
-                        mission.queue_list(), 1) if m["id"] == mid), 1)
-                    mouth.say(
-                        f"Queued, number {pos} in line. "
-                        + ("A restart is pending; it starts after that."
-                           if mission.restart_pending() else
-                           "Another mission is working on Jarvis itself; "
-                           "this one starts by itself when it finishes."))
-                elif mid:
-                    n = len(mission.running_list())
-                    mouth.say(f"Mission launched. {n} running now. Watch "
-                              "the icons top left, sir.")
-                else:
-                    mouth.say("That mission could not start, sir.")
-            elif kind == "stop":
-                q = len(mission.queue_list())
-                n = await asyncio.to_thread(mission.stop)
-                mouth.say(f"Stopping {n - q} mission{'s' if n - q != 1 else ''}"
-                          + (f" and clearing {q} queued." if q else ".")
-                          if n else "Nothing is running.")
-            elif kind == "clearqueue":
-                q = mission.queue_list()
-                for m in q:
-                    await asyncio.to_thread(mission.cancel, m["id"])
-                mouth.say(f"Cleared {len(q)} queued mission"
-                          f"{'s' if len(q) != 1 else ''}." if q
-                          else "The queue is empty, sir.")
-            elif kind == "tell":
-                run = mission.running_list()
-                if run and mission.tell(run[-1]["id"], arg):
-                    mouth.say(f"Passed to {run[-1].get('title', 'the mission')}.")
-                else:
-                    mouth.say("No mission is running to tell, sir.")
-            elif kind == "tellnum":
-                num, msg = arg
-                mid, st = mission.num_to_id(num)
-                if not mid:
-                    mouth.say(f"There is no mission {num}, sir.")
-                elif st != "running":
-                    mouth.say(f"Mission {num} is {st}, sir. Nobody to tell.")
-                elif mission.tell(
-                        mid, f"New instruction from {CFG['owner_name']}: {msg}"):
-                    mouth.say(f"Passed to mission {num}.")
-                else:
-                    mouth.say(f"Mission {num} did not take it, sir.")
-            elif kind == "status":
-                mouth.say(_mission_status_line(mission))
+            await mission_command(mcmd, mouth)
             return True
         signals.set_state("thinking")
         signals.static_start()

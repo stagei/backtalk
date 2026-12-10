@@ -250,7 +250,11 @@ def _reg_edit(fn):
         try:
             os.close(os.open(_REG_LOCK, os.O_CREAT | os.O_EXCL))
             break
-        except FileExistsError:
+        except (FileExistsError, PermissionError):
+            # PermissionError: Windows refuses the create while the last
+            # holder's delete of the lock is still pending
+            if time.time() - t0 > 60:
+                raise TimeoutError("registry lock is busy")
             # Only a lock nobody has held for 10 s was left by a crashed
             # holder. A live holder can need several seconds (the replace
             # below retries while a reader has the file open).
@@ -380,7 +384,61 @@ def _title(task):
     return _clip(first, 44)
 
 
+# Runs in a short-lived python that starts the real process and exits at
+# once. The real process is then nobody's child: Restart-Jarvis stops the
+# voice line with taskkill /T, which follows parent pids and used to take
+# every runner the voice line (or a shell under it) had started.
+_LAUNCHER = r"""
+import json, subprocess, sys
+a = json.loads(sys.argv[1])
+kw = dict(cwd=a["cwd"], close_fds=True, stdin=subprocess.DEVNULL)
+if a["show"] is not None:
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = a["show"]
+    kw["startupinfo"] = si
+with open(a["log"], "ab") as log:
+    kw.update(stdout=log, stderr=log)
+    try:
+        p = subprocess.Popen(a["argv"], creationflags=a["flags"] | 0x01000000, **kw)
+    except OSError:
+        p = subprocess.Popen(a["argv"], creationflags=a["flags"], **kw)
+print(p.pid)
+"""
+
+
 def _spawn_detached(argv, cwd, log_path):
+    """Start argv with no parent left behind (Windows); returns its pid, or
+    None when the launcher failed and it was started directly instead."""
+    if os.name == "nt":
+        wkw = popen_window_kwargs()
+        flags = wkw["creationflags"] | subprocess.CREATE_NEW_PROCESS_GROUP
+        si = wkw.get("startupinfo")
+        spec = json.dumps({"argv": argv, "cwd": cwd, "log": log_path,
+                           "flags": flags,
+                           "show": si.wShowWindow if si else None})
+        run = [sys.executable, "-c", _LAUNCHER, spec]
+        try:
+            try:
+                r = subprocess.run(run, cwd=cwd, stdin=subprocess.DEVNULL,
+                                   capture_output=True, timeout=30,
+                                   creationflags=subprocess.CREATE_NO_WINDOW
+                                   | subprocess.CREATE_BREAKAWAY_FROM_JOB)
+            except OSError:
+                r = subprocess.run(run, cwd=cwd, stdin=subprocess.DEVNULL,
+                                   capture_output=True, timeout=30,
+                                   creationflags=subprocess.CREATE_NO_WINDOW)
+            if r.returncode == 0:
+                return int(r.stdout.strip())
+            _qlog(f"launcher failed ({r.returncode}), starting directly: "
+                  + r.stderr.decode("utf-8", "replace")[-300:])
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            _qlog(f"launcher failed ({e!r}), starting directly")
+    _spawn_direct(argv, cwd, log_path)
+    return None
+
+
+def _spawn_direct(argv, cwd, log_path):
     flags = 0
     errlog = open(log_path, "ab")
     kw = dict(cwd=cwd, close_fds=True, stdin=subprocess.DEVNULL,
@@ -428,7 +486,7 @@ def _qlock(wait_s=15):
         try:
             os.close(os.open(_Q_LOCK, os.O_CREAT | os.O_EXCL))
             break
-        except FileExistsError:
+        except (FileExistsError, PermissionError):   # see _reg_edit
             try:   # a crashed holder left it behind
                 if time.time() - os.path.getmtime(_Q_LOCK) > 30:
                     os.remove(_Q_LOCK)
@@ -664,7 +722,8 @@ def _alive(pid):
 
 def recover():
     """Boot-time sweep: a mission still marked running whose runner is gone
-    (Restart-Jarvis kills the whole process tree) is marked failed, so it
+    (it crashed or was killed; a Jarvis restart leaves runners alone since
+    they are nobody's child, see _LAUNCHER) is marked failed, so it
     neither blocks the self lock nor sits there as 'lost'. Returns the
     failed missions; mission.resume(id) continues one."""
     out = []
@@ -683,8 +742,8 @@ def recover():
         m["status"] = "failed"
         m["live"] = None
         m["updated"] = time.time()
-        _event(m, "error", "Runner gone: killed by a Jarvis restart or a "
-               "crash. mission.resume(id) continues it.")
+        _event(m, "error", "Runner gone: it crashed or was killed. "
+               "mission.resume(id) continues it.")
         _write_state(n, m)
         _qlog(f"recover {n}: runner gone, marked failed")
         out.append(m)
