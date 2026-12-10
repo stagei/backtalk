@@ -15,7 +15,7 @@ import subprocess
 import threading
 import time
 
-from backtalk import mission, signals
+from backtalk import jlog, mission, signals
 from backtalk.config import CFG
 from backtalk.vlog import log
 
@@ -59,6 +59,7 @@ def _fetch(minutes):
 
 
 def _ack(text):
+    jlog.conv("out", "sms", text, stage="sent")
     cmd = ("Import-Module $env:SMS_MODULE -Force -WarningAction "
            "SilentlyContinue *>$null; Connect-TwilioService *>$null;"
            " Send-TwilioSms -To $env:SMS_TO -Message $env:SMS_ACK | Out-Null")
@@ -86,6 +87,17 @@ def _handle(msg):
     body = (msg.get("body") or "").strip()
     if not body:
         return
+    jlog.conv("in", "sms", body, stage="received", sid=msg.get("sid"))
+    if body.strip(" .!").lower() in ("ack", "got it", "ok", "okay"):
+        try:
+            from backtalk import apps_voice
+            if apps_voice.plan_pending():
+                apps_voice.plan_ack("sms")
+                signals.feed("sys", "Plan reminder acknowledged by SMS.")
+                _ack("Jarvis: plan acknowledged, no more reminders today.")
+                return
+        except Exception as e:
+            log("smsbridge: plan ack failed: %r" % (e,))
     r = route(body)
     if not r:
         log("smsbridge: no running mission for: " + body[:60])

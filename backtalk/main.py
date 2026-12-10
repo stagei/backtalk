@@ -59,6 +59,7 @@ Say "goodbye <name>" / "end voice mode" to hang up. Ctrl-C works.
 """
 import asyncio
 import json
+import os
 import queue
 import re
 import socket
@@ -66,9 +67,13 @@ import sys
 import threading
 import time
 
+from backtalk import apps_voice
+from backtalk import jlog
 from backtalk import signals
 from backtalk import vtrace
 from backtalk.config import CFG
+
+jlog.set_src("voice")
 
 if CFG.get("brain") == "copilot":
     from backtalk import brain_copilot as _brain_mod
@@ -438,7 +443,8 @@ def _mission_status_line(mission):
     run = mission.running_list()
     allm = mission.all_missions(2 * 3600)
     done = [m for m in allm if m["status"] == "done"]
-    bad = [m for m in allm if m["status"] in ("failed", "lost", "stopped")]
+    bad = [m for m in allm if m["status"] in mission.DEAD]
+    hung = [m for m in run if m.get("watch") == "hung"]
     queued = mission.queue_list()
     if not allm:
         return "No missions, sir."
@@ -448,10 +454,17 @@ def _mission_status_line(mission):
     if done:
         parts.append(f"{len(done)} finished")
     if bad:
-        parts.append(f"{len(bad)} failed or stopped")
+        parts.append(f"{len(bad)} failed, crashed or stopped")
+    if hung:
+        parts.append(f"{len(hung)} looking hung")
     line = ", ".join(parts) + "."
     for m in run[:3]:
-        line += f" {m.get('title', 'a mission')}: {m.get('intent') or 'working'}."
+        try:
+            when = ", " + mission.spoken_time(m)
+        except Exception:
+            when = ""
+        line += (f" {m.get('title', 'a mission')}: "
+                 f"{m.get('intent') or 'working'}{when}.")
     if queued:
         line += " Next in the queue: " + queued[0].get("title", "a mission") + "."
     if mission.restart_pending():
@@ -522,16 +535,39 @@ async def mission_watch(mouth, signals):
     """Every 30 s: recover dead runs (first pass, after a restart), pump the
     queue, and announce transitions: a queued mission that started, and
     every mission that ended. Missing heartbeats flip a run to 'lost'
-    (mission.read) so a dead runner never stays 'running' on the canvas."""
+    (mission.read) so a dead runner never stays 'running' on the canvas.
+    Every mission.WATCH_EVERY_S the watchdog checks each running mission
+    (process alive, real activity) and the ones it newly calls hung or
+    crashed are announced once, by voice and in the feed."""
     from backtalk import mission
     seen = {}
     first = True
     last_restart = None
+    last_watch = 0.0
     while True:
         try:
             if first:
                 for m in await asyncio.to_thread(mission.recover):
                     log(f"[mission] recovered dead run: {m.get('title')}")
+            says = []
+            if time.time() - last_watch >= mission.WATCH_EVERY_S:
+                last_watch = time.time()
+                flagged = await asyncio.to_thread(mission.watchdog)
+                nums = {e["id"]: e["num"] for e in
+                        await asyncio.to_thread(mission.registry)} \
+                    if flagged else {}
+                for f in flagged:
+                    num = nums.get(f["id"], "")
+                    word = "looks hung" if f["state"] == "hung" \
+                        else "crashed"
+                    signals.feed("sys", f"Mission {num} {f['title']}: "
+                                 f"{word}, {f['reason']}. It stays on the "
+                                 "list: rerun or remove it from the face.")
+                    log(f"[mission] watchdog: {f['id']} {f['state']}: "
+                        f"{f['reason']}")
+                    says.append(f"Mission {num} {f['title']} {word}.")
+                    seen[f["id"]] = "crashed" if f["state"] == "crashed" \
+                        else seen.get(f["id"])
             started = await asyncio.to_thread(mission.pump)
             # every mission call is file work (registry lock, a read of each
             # mission folder): never on the event loop the voice runs on
@@ -547,7 +583,6 @@ async def mission_watch(mouth, signals):
                 if q:
                     signals.feed("sys", "Queued missions: " + ", ".join(
                         f"{e['num']} {e['title']}" for e in q))
-            says = []
             for m in await asyncio.to_thread(mission.all_missions, 3600):
                 prev = seen.get(m["id"])
                 cur = m["status"]
@@ -568,9 +603,12 @@ async def mission_watch(mouth, signals):
                         cur in ("running", "queued"):
                     continue
                 word = {"done": "finished", "failed": "failed",
-                        "lost": "lost contact", "stopped": "was stopped"
+                        "lost": "lost contact", "stopped": "was stopped",
+                        "crashed": "crashed"
                         }.get(cur, cur)
                 signals.feed("sys", f"Mission {title}: {word}.")
+                jlog.event("mission_status", id=m["id"], title=title,
+                           status=cur, prev=prev, seen_by="voice_watcher")
                 says.append(f"Mission {title} {word}.")
             pend = await asyncio.to_thread(mission.restart_pending)
             stamp = pend and pend.get("requested")
@@ -601,8 +639,10 @@ async def audio_watch(mouth, signals):
                 mouth.shut_up()
                 signals.static_stop()
                 log("[audio] silent mode on")
+                jlog.event("mode", key="silent", value=True)
             elif was and not now:
                 log("[audio] silent mode off")
+                jlog.event("mode", key="silent", value=False)
                 mouth.say("Back online, sir.")
             was = now
         except Exception as e:
@@ -617,6 +657,7 @@ def run_audio_verb(verb, mouth, signals):
     was = signals.pref(key)
     signals.set_prefs(**{key: val})
     log(f"[console] {key} -> {val}")
+    jlog.event("mode", key=key, value=val, via="console")
     if key == "silent":
         if val:
             mouth.shut_up()
@@ -880,17 +921,19 @@ def _inbox_reader(q: "queue.Queue[str]"):
     typed turn: it answers a pending permission ask, interrupts a reply,
     and runs voice-console phrases, exactly like typing here."""
     while True:
-        for line in signals.take_inbox():
-            line = _join_paste(line)
+        for item in signals.take_inbox_items():
+            line = _join_paste(item["text"])
             if line:
                 print(f"[chat]   {line}", flush=True)
                 # The gateway touches last_phone just before proxying a
                 # phone /say, so a fresh one means this line came from the
                 # phone page (typed or Siri dictation look the same here).
                 age = _last_phone_age()
-                q.put(vtrace.tag(line, "phone_text"
-                                 if age is not None and age < 5.0
-                                 else "pc_chatbar", phone_age=age))
+                ln = vtrace.tag(line, "phone_text"
+                                if age is not None and age < 5.0
+                                else "pc_chatbar", phone_age=age)
+                ln.mid = item.get("mid")
+                q.put(ln)
         time.sleep(0.25)
 
 
@@ -932,7 +975,7 @@ async def speak_reply(brain: WarmBrain, mouth: Mouth, text: str):
         s = " ".join(raw.replace("`", "").split()).strip()
         if not s:
             return
-        signals.feed("agent", s)
+        signals.feed("agent", s, channel="jarvis", cid=cid)
         last[0] = s
         n_sent[0] += 1
         if first:
@@ -1004,6 +1047,8 @@ async def amain():
     mouth = Mouth()
     ears = Ears()
     signals.reset_session_files()
+    jlog.event("voice_up", pid=os.getpid(), brain=CFG.get("brain"),
+               mic=_MIC["mode"], seeded=signals.seed_feed())
     brain = WarmBrain(model=model,
                       can_use_tool=make_permission_gate(mouth),
                       resume_id=resume_id)
@@ -1053,6 +1098,7 @@ async def amain():
         kind = ("timed out" if isinstance(e, asyncio.TimeoutError)
                 else f"failed: {e!r}"[:220])
         log(f"[backtalk] BRAIN CONNECT {kind}")
+        jlog.event("brain_connect", ok=False, why=kind)
         _who = {"copilot": "GitHub Copilot",
                 "cursor": "Cursor CLI"}.get(CFG.get("brain"),
                                             "Claude Code")
@@ -1064,6 +1110,7 @@ async def amain():
         mouth.wait_done(timeout=30)
         raise SystemExit(1)
     log("[backtalk] brain warm")
+    jlog.event("brain_connect", ok=True, model=brain.model)
     # the hidden warmup ping is plumbing, not conversation
     brain.session.update(turns=0, out_tokens=0, in_tokens=0, cost=0.0)
     # a configured effort level applies at launch (saved by the spoken
@@ -1085,7 +1132,7 @@ async def amain():
             return
         log(f"[{NAME}] (background) {s}")
         if mouth.speaking or (speak_task and not speak_task.done()):
-            signals.feed("agent", s)
+            signals.feed("agent", s, channel="jarvis")
         else:
             mouth.say(s)
     brain.on_aside = on_aside
@@ -1099,6 +1146,7 @@ async def amain():
     typed_fut: asyncio.Future | None = None
     mission_task = asyncio.create_task(mission_watch(mouth, signals))
     audio_task = asyncio.create_task(audio_watch(mouth, signals))
+    apps_task = asyncio.create_task(apps_voice.notes_watch(signals))
     async def run_console(verb):
         """One voice-console verb. The current reply was already
         cancelled and awaited by handle(); the pipe gets drained here
@@ -1252,7 +1300,8 @@ async def amain():
                      route_now="phone" if remote.routing() else "pc",
                      why=remote.routing_info())
         log(f"[you]    {text}")
-        signals.feed("you", text)
+        signals.feed("you", text, channel=text.source, cid=text.cid,
+                     mid=getattr(text, "mid", None))
         signals.clear_ask("question")
         # A pending spoken permission ask owns the next utterance IF
         # that utterance started after the ask was posed. Speech that
@@ -1299,6 +1348,7 @@ async def amain():
             log("[turn] interrupted mid-reply by new input")
             vtrace.trace("interrupt", cid=text.cid, by="new_input",
                          source=text.source)
+            jlog.event("interrupt", by="new_input", source=text.source)
             signals.feed("sys", "Interrupted.")
             _deny_pending()          # an ask never outlives its turn
             speak_task.cancel()
@@ -1323,6 +1373,14 @@ async def amain():
         mcmd = mission_match(text)
         if mcmd:
             await mission_command(mcmd, mouth)
+            return True
+        try:
+            acmd = apps_voice.match(text)
+        except Exception as e:
+            log(f"[apps] match failed: {e!r}")
+            acmd = None
+        if acmd:
+            await apps_voice.command(acmd, mouth, signals)
             return True
         signals.set_state("thinking")
         signals.static_start()
@@ -1421,6 +1479,7 @@ async def amain():
                 if speak_task and not speak_task.done() and not perm_wait:
                     log("[turn] interrupted mid-reply — key pressed")
                     vtrace.trace("interrupt", by="ptt_key")
+                    jlog.event("interrupt", by="ptt_key")
                     signals.feed("sys", "Interrupted.")
                     speak_task.cancel()          # the button = interrupt
                 # During a permission ask the TURN stays alive; the
@@ -1472,6 +1531,7 @@ async def amain():
         signals.clear_ask()
         await brain.stop()
         log("[backtalk] hung up")
+        jlog.event("voice_down", pid=os.getpid())
 
 
 # Loopback port used purely as a mutex. Nothing is ever served on it.
